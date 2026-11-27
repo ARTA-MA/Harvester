@@ -1,0 +1,14 @@
+/target/
+/dist/
+/verification/
+/config.json
+/.env
+/.env.*
+/.vs/
+*.pdb
+*.exe
+*.zip
+*.log
+*.user
+Thumbs.db
+Desktop.ini

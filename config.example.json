@@ -1,0 +1,18 @@
+{
+  "min_gold": 2000000,
+  "min_elixir": 2000000,
+  "max_skips": 200,
+  "settle_delay": 0.0,
+  "stable_span": 0.0,
+  "stable_timeout": 2.0,
+  "panel_timeout": 20.0,
+  "min_skip_interval": 0.0,
+  "require": "either",
+  "stop_on_progress_base": true,
+  "stay_visible": true,
+  "ocr_backend": "auto",
+  "window_title": "",
+  "regions": {
+    "next": null
+  }
+}

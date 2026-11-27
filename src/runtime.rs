@@ -1,0 +1,482 @@
+use crate::{
+    config::{ClientAnchor, Config},
+    imaging::{self, Frame},
+    logic::{Budget, Decision, format_number},
+    ocr::OcrEngine,
+    platform::{
+        self, GameWindow, Hotkey, Hotkeys, VirtualDesktop, WindowCapture, desktop::GameDesktop,
+    },
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::Foundation::HWND;
+
+mod flow;
+use flow::{ClickResult, FlowIo, Sample, Scan};
+
+#[derive(Clone)]
+pub struct RuntimeControl {
+    active: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+}
+impl RuntimeControl {
+    pub fn new(active: bool) -> Self {
+        Self {
+            active: Arc::new(AtomicBool::new(active)),
+            quit: Arc::new(AtomicBool::new(false)),
+        }
+    }
+    pub fn start(&self) {
+        if !self.is_stopped() {
+            self.active.store(true, Ordering::SeqCst);
+        }
+    }
+    pub fn pause(&self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+    pub fn stop(&self) {
+        self.quit.store(true, Ordering::SeqCst);
+        self.pause();
+    }
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst) && !self.is_stopped()
+    }
+    pub fn is_stopped(&self) -> bool {
+        self.quit.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeEvent {
+    Running,
+    Paused(String),
+    Reading {
+        gold: i64,
+        elixir: i64,
+    },
+    Skipped {
+        total: u64,
+    },
+    Match {
+        gold: i64,
+        elixir: i64,
+        reason: String,
+    },
+    Stopped,
+}
+
+struct Target {
+    game: GameWindow,
+    capture: WindowCapture,
+    anchor: ClientAnchor,
+}
+impl Target {
+    fn sample_frame(&mut self) -> Result<Frame> {
+        ensure!(
+            self.game.is_open(),
+            "The selected game window closed. Choose its new window before starting another search"
+        );
+        let frame = self.capture.frame()?;
+        Ok(if frame.height == 1080 {
+            frame
+        } else {
+            frame.normalize()
+        })
+    }
+}
+struct NativeFlow<'a> {
+    target: &'a mut Target,
+    ocr: &'a mut OcrEngine,
+    control: &'a RuntimeControl,
+    clock: Instant,
+    check_progress: bool,
+    last_frame: Option<Frame>,
+    last_input: Option<([i64; 2], [[Frame; 2]; 2])>,
+}
+impl FlowIo for NativeFlow<'_> {
+    fn now(&self) -> f64 {
+        self.clock.elapsed().as_secs_f64()
+    }
+    fn alive(&self) -> bool {
+        self.control.is_active()
+    }
+    fn sleep(&mut self, seconds: f64) {
+        thread::sleep(Duration::from_secs_f64(seconds));
+    }
+    fn panel_visible(&mut self) -> Result<bool> {
+        Ok(imaging::loot_boxes(&self.target.sample_frame()?).is_some())
+    }
+    fn sample(&mut self, unchanged: Option<[i64; 2]>) -> Result<Sample> {
+        let frame = self.target.sample_frame()?;
+        let Some((wide, narrow)) = imaging::loot_crops(&frame)? else {
+            return Ok(Sample::NoPanel);
+        };
+        if !self.alive() {
+            return Ok(Sample::Panel(None));
+        }
+        let crops = [wide, narrow];
+        // During click confirmation, unchanged pixels still depict the previous loot.
+        // A replacement pair always receives three independent OCR calls.
+        if let Some((previous, old)) = &self.last_input
+            && unchanged == Some(*previous)
+            && crops
+                .iter()
+                .flatten()
+                .zip(old.iter().flatten())
+                .all(|(a, b)| a.width == b.width && a.height == b.height && a.bgr == b.bgr)
+        {
+            return Ok(Sample::Panel(Some(*previous)));
+        }
+        let pair = match self.ocr.read_pair(&crops[0], &crops[1]) {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("[ocr] read failed: {error:#}");
+                None
+            }
+        };
+        if self.check_progress && pair.is_some() {
+            self.last_frame = Some(frame);
+        }
+        self.last_input = pair.map(|pair| (pair, crops));
+        Ok(Sample::Panel(pair))
+    }
+    fn progress_base(&self) -> Option<String> {
+        self.last_frame.as_ref().and_then(|frame| {
+            let scores = imaging::progress_scores(frame);
+            scores.hit().then(|| scores.reason())
+        })
+    }
+    fn click(&mut self, target: usize) -> Result<bool> {
+        platform::dispatch_next(self.target.game, target as HWND, self.target.anchor, || {
+            self.control.is_active()
+        })
+    }
+}
+
+#[derive(Default)]
+struct SearchState {
+    budget: Budget,
+    total: u64,
+    cached_target: Option<usize>,
+    pending: Option<PendingSkip>,
+}
+struct PendingSkip {
+    target: usize,
+    pair: [i64; 2],
+}
+impl SearchState {
+    fn confirmed(&mut self, target: usize, now: f64, report: &mut impl FnMut(RuntimeEvent)) {
+        self.cached_target = Some(target);
+        self.budget.clicked(now);
+        self.total += 1;
+        report(RuntimeEvent::Skipped { total: self.total });
+    }
+}
+enum Outcome {
+    Continue,
+    Pause(String),
+    Matched {
+        pair: [i64; 2],
+        progress: Option<String>,
+    },
+}
+
+fn inspect_base(
+    io: &mut NativeFlow<'_>,
+    cfg: &Config,
+    state: &mut SearchState,
+    report: &mut impl FnMut(RuntimeEvent),
+) -> Result<Outcome> {
+    let scan = flow::scan(io, cfg.stable_timeout, cfg.panel_timeout)?;
+    if !io.alive() {
+        return Ok(Outcome::Continue);
+    }
+    let (mut pair, saw_clouds) = match scan {
+        Scan::Stable { pair, saw_clouds } => (pair, saw_clouds),
+        Scan::Cancelled => return Ok(Outcome::Continue),
+        Scan::MissingPanel => {
+            if let Some(pending) = state.pending.take() {
+                state.confirmed(pending.target, io.now(), report);
+            }
+            return Ok(Outcome::Pause(format!(
+                "Loot panel did not appear within {} s",
+                cfg.panel_timeout
+            )));
+        }
+        Scan::Unstable => {
+            return Ok(Outcome::Pause(format!(
+                "Could not detect stable loot values within {} s",
+                cfg.panel_timeout
+            )));
+        }
+    };
+    if let Some(pending) = state.pending.take() {
+        if !saw_clouds && pair == pending.pair {
+            return Ok(Outcome::Pause(
+                "previous Next click is still unconfirmed; resume to retry".into(),
+            ));
+        }
+        state.confirmed(pending.target, io.now(), report);
+    }
+    while io.alive() {
+        report(RuntimeEvent::Reading {
+            gold: pair[0],
+            elixir: pair[1],
+        });
+        let progress = io.progress_base();
+        if !io.alive() {
+            return Ok(Outcome::Continue);
+        }
+        match state.budget.decide(cfg, Some(pair), progress.is_some()) {
+            Decision::Progress | Decision::Match => return Ok(Outcome::Matched { pair, progress }),
+            Decision::PauseBudget => {
+                return Ok(Outcome::Pause(format!("hit max_skips={}", cfg.max_skips)));
+            }
+            Decision::Skip => {}
+            _ => return Ok(Outcome::Continue),
+        }
+        let mut targets: Vec<usize> = platform::click_targets(io.target.game.hwnd())
+            .into_iter()
+            .map(|h| h as usize)
+            .collect();
+        if let Some(index) = targets.iter().position(|&h| Some(h) == state.cached_target) {
+            targets[..=index].rotate_right(1);
+        }
+        match flow::click_and_confirm(io, &targets, pair)? {
+            ClickResult::Accepted(target) => {
+                state.confirmed(target, io.now(), report);
+                break;
+            }
+            ClickResult::NextBase {
+                target,
+                pair: replacement,
+            } => {
+                state.confirmed(target, io.now(), report);
+                pair = replacement;
+            }
+            ClickResult::Changed(target) | ClickResult::Cancelled(target) => {
+                state.pending = target.map(|target| PendingSkip { target, pair });
+                break;
+            }
+            ClickResult::Progress(reason) => {
+                return Ok(Outcome::Matched {
+                    pair,
+                    progress: Some(reason),
+                });
+            }
+            ClickResult::Rejected => {
+                return Ok(Outcome::Pause(
+                    "The game did not respond to the window-targeted Next click. Check its calibration and support for window messages".into(),
+                ));
+            }
+        }
+    }
+    Ok(Outcome::Continue)
+}
+
+pub fn run(cfg: &Config, ocr: &mut OcrEngine) -> Result<()> {
+    let control = RuntimeControl::new(false);
+    let _console_cancel =
+        platform::ConsoleCancel::start(control.active.clone(), control.quit.clone())?;
+    let game = GameWindow::from_title(&cfg.window_title)?;
+    let keys = Hotkeys::start(control.active.clone(), control.quit.clone())?;
+    println!("[bot] F6 = start/pause, F7 = menu.");
+    run_controlled(cfg, ocr, &control, game, |event| match event {
+        RuntimeEvent::Running => println!("[bot] RUNNING"),
+        RuntimeEvent::Paused(reason) => println!("[bot] paused: {reason}. F6 to resume."),
+        RuntimeEvent::Reading { gold, elixir } => println!(
+            "[bot] gold={} elixir={}",
+            format_number(gold),
+            format_number(elixir)
+        ),
+        RuntimeEvent::Skipped { total } => println!("[bot] Next confirmed (skips={total})"),
+        RuntimeEvent::Match { reason, .. } => {
+            println!("[bot] {reason} - paused. F6 to resume.")
+        }
+        RuntimeEvent::Stopped => println!("[bot] stopped"),
+    })?;
+    while let Some(event) = keys.try_recv() {
+        ensure!(event != Hotkey::Failed, "F6/F7 hotkey listener stopped");
+    }
+    Ok(())
+}
+
+pub fn run_controlled(
+    cfg: &Config,
+    ocr: &mut OcrEngine,
+    control: &RuntimeControl,
+    game: GameWindow,
+    mut events: impl FnMut(RuntimeEvent),
+) -> Result<()> {
+    let result = search(cfg, ocr, control, game, &mut events);
+    control.stop();
+    events(RuntimeEvent::Stopped);
+    result
+}
+
+fn search(
+    cfg: &Config,
+    ocr: &mut OcrEngine,
+    control: &RuntimeControl,
+    game: GameWindow,
+    events: &mut impl FnMut(RuntimeEvent),
+) -> Result<()> {
+    cfg.validate_runtime()?;
+    ensure!(cfg.regions.next.is_some(), "Next button is not calibrated");
+    if control.is_stopped() {
+        return Ok(());
+    }
+    let vd = if cfg.stay_visible {
+        None
+    } else {
+        Some(
+            VirtualDesktop::new()
+                .context("Hidden mode could not access Windows virtual desktops")?,
+        )
+    };
+    let mut placement = vd.as_ref().map(|vd| GameDesktop::new(vd, game));
+    let clock = Instant::now();
+    let mut target: Option<Target> = None;
+    let mut state = SearchState::default();
+    let mut was_active = false;
+    let result = (|| -> Result<()> {
+        loop {
+            if control.is_stopped() {
+                break;
+            }
+            if !control.is_active() {
+                target.take();
+                if let Some(placement) = placement.as_mut() {
+                    placement.restore()?;
+                }
+                if was_active {
+                    events(RuntimeEvent::Paused("paused by user".into()));
+                }
+                was_active = false;
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            if !was_active {
+                events(RuntimeEvent::Running);
+                was_active = true;
+            }
+            ensure!(
+                game.is_open(),
+                "The selected game window closed. Choose its new window before starting another search"
+            );
+            if target.is_none() {
+                let mut prepare = || -> Result<Target> {
+                    let anchor = platform::next_anchor(game.hwnd(), &cfg.regions)?;
+                    let target = Target {
+                        game,
+                        anchor,
+                        capture: WindowCapture::new(game.hwnd())?,
+                    };
+                    if let Some(placement) = placement.as_mut() {
+                        placement.hide()?;
+                    }
+                    Ok(target)
+                };
+                match prepare() {
+                    Ok(bound) => target = Some(bound),
+                    Err(error) => {
+                        control.pause();
+                        if let Some(placement) = placement.as_mut() {
+                            placement.restore()?;
+                        }
+                        events(RuntimeEvent::Paused(format!(
+                            "Could not prepare the selected game window: {error:#}"
+                        )));
+                        was_active = false;
+                        platform::beep(500, 400);
+                        continue;
+                    }
+                }
+            }
+            let mut io = NativeFlow {
+                target: target.as_mut().context("Capture context was lost")?,
+                ocr,
+                control,
+                clock,
+                check_progress: cfg.stop_on_progress_base,
+                last_frame: None,
+                last_input: None,
+            };
+            match inspect_base(&mut io, cfg, &mut state, events)? {
+                Outcome::Continue => {}
+                Outcome::Pause(reason) => {
+                    control.pause();
+                    target.take();
+                    if let Some(placement) = placement.as_mut() {
+                        placement.restore()?;
+                    }
+                    events(RuntimeEvent::Paused(reason));
+                    was_active = false;
+                    platform::beep(500, 400);
+                }
+                Outcome::Matched { pair, progress } => {
+                    control.pause();
+                    was_active = false;
+                    target.take();
+                    if let Some(placement) = placement.as_mut() {
+                        placement.restore()?;
+                    }
+                    let reason = progress
+                        .as_ref()
+                        .map_or_else(|| "MATCH".into(), |s| format!("PROGRESS BASE ({s})"));
+                    events(RuntimeEvent::Match {
+                        gold: pair[0],
+                        elixir: pair[1],
+                        reason,
+                    });
+                    if progress.is_some() {
+                        platform::beep(900, 150);
+                        platform::beep(900, 150);
+                        platform::beep(1500, 300);
+                    } else {
+                        platform::beep(1200, 200);
+                        platform::beep(1600, 300);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    control.stop();
+    drop(target);
+    let cleanup = placement.as_mut().map_or(Ok(()), GameDesktop::restore);
+    match (result, cleanup) {
+        (Err(error), Err(cleanup)) => {
+            Err(error.context(format!("Desktop restoration also failed: {cleanup:#}")))
+        }
+        (result, cleanup) => result.and(cleanup),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_gui_and_hotkey_state_supports_resume_pause_and_terminal_stop() {
+        let ui = RuntimeControl::new(true);
+        let worker = ui.clone();
+        assert!(worker.is_active());
+        ui.pause();
+        assert!(!worker.is_active());
+        worker.active.fetch_xor(true, Ordering::SeqCst);
+        assert!(ui.is_active());
+        ui.pause();
+        ui.start();
+        assert!(worker.is_active());
+        worker.stop();
+        ui.start();
+        assert!(ui.is_stopped() && !ui.is_active());
+    }
+}

@@ -1,0 +1,17 @@
+* text=auto
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.ico binary
+*.f32 binary
+*.ttf binary
+*.onnx binary
+*.dll binary
+# Preserve upstream license texts verbatim.
+notices/** -text -whitespace
+assets/runtime/LICENSE -text -whitespace
+assets/runtime/ThirdPartyNotices.txt -text -whitespace

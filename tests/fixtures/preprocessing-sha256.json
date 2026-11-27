@@ -1,0 +1,114 @@
+[
+  {
+    "Hash": "98E117C0B935118657A59E2DAAA8B4D17ED1465A1B0EED50449D9ECA34EB5634",
+    "Path": "tests/fixtures/preprocessing/prep_100x10_otsu.expected.f32"
+  },
+  {
+    "Hash": "A8AE1AA1205FDC6CF0E15735A8BDE2DD30B049B6A871ECBFCAC64D20E0EFE3BE",
+    "Path": "tests/fixtures/preprocessing/prep_100x10_otsu.png"
+  },
+  {
+    "Hash": "A13AC9BF32609DCB0612EFA8763205C3BF46B9502833CA275E08BD0BE6675972",
+    "Path": "tests/fixtures/preprocessing/prep_100x10_raw.expected.f32"
+  },
+  {
+    "Hash": "A8AE1AA1205FDC6CF0E15735A8BDE2DD30B049B6A871ECBFCAC64D20E0EFE3BE",
+    "Path": "tests/fixtures/preprocessing/prep_100x10_raw.png"
+  },
+  {
+    "Hash": "1091E0C459B975528C8C34213450724FEC74021C4C07C8726902A1C73FF4F437",
+    "Path": "tests/fixtures/preprocessing/prep_13x5_otsu.expected.f32"
+  },
+  {
+    "Hash": "88CAC528801ED57E8F0D944B6C7C93C3A07AB0DE70F3C486B75E7F63601AE835",
+    "Path": "tests/fixtures/preprocessing/prep_13x5_otsu.png"
+  },
+  {
+    "Hash": "54B823925199A918C8A50FC36F1EAD2DE0DED3A223FC279EA31C53413D876D37",
+    "Path": "tests/fixtures/preprocessing/prep_13x5_raw.expected.f32"
+  },
+  {
+    "Hash": "88CAC528801ED57E8F0D944B6C7C93C3A07AB0DE70F3C486B75E7F63601AE835",
+    "Path": "tests/fixtures/preprocessing/prep_13x5_raw.png"
+  },
+  {
+    "Hash": "2D8941F99FEE10EF5A095BEBBD9870FAC27CCCD94097CC658A9C468276AE800A",
+    "Path": "tests/fixtures/preprocessing/prep_1x48_otsu.expected.f32"
+  },
+  {
+    "Hash": "7A8EB306E46DB50E2A8D6BEC556CB483B9FCF8A13ED752804458883C908051CD",
+    "Path": "tests/fixtures/preprocessing/prep_1x48_otsu.png"
+  },
+  {
+    "Hash": "5A7F2AC3E3A20A90A9E660DB5D5419B0A0CC3B300DFF4A94D42953086F6CCF91",
+    "Path": "tests/fixtures/preprocessing/prep_1x48_raw.expected.f32"
+  },
+  {
+    "Hash": "7A8EB306E46DB50E2A8D6BEC556CB483B9FCF8A13ED752804458883C908051CD",
+    "Path": "tests/fixtures/preprocessing/prep_1x48_raw.png"
+  },
+  {
+    "Hash": "B44086A40015865E3665C4F40C633A273E71A3777DB2B1E7B0E119870455CB07",
+    "Path": "tests/fixtures/preprocessing/prep_340x60_otsu.expected.f32"
+  },
+  {
+    "Hash": "1AE4575DAA19F03486C9F15D0D03BC31C7CEBE00090FE7C017A552107639C841",
+    "Path": "tests/fixtures/preprocessing/prep_340x60_otsu.png"
+  },
+  {
+    "Hash": "686760CECF5AD21ECA745FC256909A3FCB514FFF4F7F320E4D16471715038992",
+    "Path": "tests/fixtures/preprocessing/prep_340x60_raw.expected.f32"
+  },
+  {
+    "Hash": "1AE4575DAA19F03486C9F15D0D03BC31C7CEBE00090FE7C017A552107639C841",
+    "Path": "tests/fixtures/preprocessing/prep_340x60_raw.png"
+  },
+  {
+    "Hash": "8D4DC67279F0FB05329F52EB8DB2A7FB24BFC2073523212D0BBEE8B52ED66EA5",
+    "Path": "tests/fixtures/preprocessing/prep_3x100_otsu.expected.f32"
+  },
+  {
+    "Hash": "9A1F56C9FF80D196A6C116453128350917FE10716A8BA28EBB72DD2F396C963A",
+    "Path": "tests/fixtures/preprocessing/prep_3x100_otsu.png"
+  },
+  {
+    "Hash": "7A70DC33A64109BAB08FC82DEF17046A7511ED8E60FABAF2EFC1CF8D0BB08C76",
+    "Path": "tests/fixtures/preprocessing/prep_3x100_raw.expected.f32"
+  },
+  {
+    "Hash": "9A1F56C9FF80D196A6C116453128350917FE10716A8BA28EBB72DD2F396C963A",
+    "Path": "tests/fixtures/preprocessing/prep_3x100_raw.png"
+  },
+  {
+    "Hash": "B4A828121D1961FEAA9884E66D7B1B16A72D00864A88A1C993D8E07D4FBCDA2D",
+    "Path": "tests/fixtures/preprocessing/prep_8x48_otsu.expected.f32"
+  },
+  {
+    "Hash": "8E529282A75795E45B0C3B56417CC6F2ADCE9D8BBAE37BBC6F3B1553161C3D95",
+    "Path": "tests/fixtures/preprocessing/prep_8x48_otsu.png"
+  },
+  {
+    "Hash": "DD3E0BB1685B2497FEF6AFD127A411156B4B34D2B7CA4D8676274FE250774C06",
+    "Path": "tests/fixtures/preprocessing/prep_8x48_raw.expected.f32"
+  },
+  {
+    "Hash": "8E529282A75795E45B0C3B56417CC6F2ADCE9D8BBAE37BBC6F3B1553161C3D95",
+    "Path": "tests/fixtures/preprocessing/prep_8x48_raw.png"
+  },
+  {
+    "Hash": "48114536863E4248DA6334E6BEE7EDDA098E184A3C0B6292EA2984D824D9A101",
+    "Path": "tests/fixtures/preprocessing/prep_9x7_otsu.expected.f32"
+  },
+  {
+    "Hash": "E8C0FA9CAFD625B95B5890B7BA8189EB5454875C934C33828B7F23D3D42E83D8",
+    "Path": "tests/fixtures/preprocessing/prep_9x7_otsu.png"
+  },
+  {
+    "Hash": "D3AF74A600071A12B5F13E95A0B37FAB564786FB5613E10E1DA67B2E05D9BC99",
+    "Path": "tests/fixtures/preprocessing/prep_9x7_raw.expected.f32"
+  },
+  {
+    "Hash": "E8C0FA9CAFD625B95B5890B7BA8189EB5454875C934C33828B7F23D3D42E83D8",
+    "Path": "tests/fixtures/preprocessing/prep_9x7_raw.png"
+  }
+]
