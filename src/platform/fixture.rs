@@ -1,4 +1,7 @@
-use super::{GameWindow, Hotkey, Hotkeys, WindowCapture, click_targets, dispatch_next};
+use super::{
+    GameWindow, Hotkey, Hotkeys, WindowCapture, WindowGesture, click_targets, dispatch_gesture,
+    dispatch_next, gesture_target,
+};
 use crate::config::ClientAnchor;
 use crate::imaging::Frame;
 use anyhow::{Context, Result, ensure};
@@ -29,9 +32,9 @@ use windows_sys::Win32::{
         GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextW, IsWindow, MSG, PM_REMOVE, PeekMessageW,
         PostQuitMessage, PostThreadMessageW, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE,
-        WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WNDCLASSW, WS_CHILD, WS_EX_APPWINDOW,
-        WS_POPUP,
+        WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WNDCLASSW,
+        WS_CHILD, WS_EX_APPWINDOW, WS_POPUP,
     },
 };
 
@@ -45,6 +48,9 @@ struct State {
     down: Cell<bool>,
     clicks: Cell<usize>,
     last: Cell<[i32; 2]>,
+    drag_moves: Cell<usize>,
+    wheel_delta: Cell<i32>,
+    wheel_point: Cell<[i32; 2]>,
     interactive: bool,
     draws: Cell<usize>,
     last_lines: Cell<i32>,
@@ -91,6 +97,22 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
     let state = unsafe { (GetWindowLongPtrW(h, GWLP_USERDATA) as *const State).as_ref() };
     if let Some(state) = state {
         match m {
+            WM_MOUSEMOVE if state.down.get() && w & 1 != 0 => {
+                state.drag_moves.set(state.drag_moves.get() + 1);
+                return 0;
+            }
+            WM_MOUSEWHEEL => {
+                state
+                    .wheel_delta
+                    .set(state.wheel_delta.get() + (w >> 16) as u16 as i16 as i32);
+                state.wheel_point.set([
+                    (l as u16 as i16) as i32,
+                    ((l as u32 >> 16) as u16 as i16) as i32,
+                ]);
+                state.panel.set(!state.panel.get());
+                unsafe { InvalidateRect(h, ptr::null(), 0) };
+                return 0;
+            }
             WM_PRINT | WM_PRINTCLIENT => {
                 state.draw(w as HDC);
                 return 1;
@@ -183,6 +205,9 @@ impl Fixture {
             down: Cell::new(false),
             clicks: Cell::new(0),
             last: Cell::new([0; 2]),
+            drag_moves: Cell::new(0),
+            wheel_delta: Cell::new(0),
+            wheel_point: Cell::new([0; 2]),
             interactive,
             draws: Cell::new(0),
             last_lines: Cell::new(0),
@@ -345,6 +370,119 @@ fn key_event(keys: &Hotkeys, id: usize, active: &AtomicBool, expected: bool) -> 
     }
 }
 
+fn background_gestures(fixture: &Fixture, unrelated: &Fixture, game: GameWindow) -> Result<()> {
+    ensure!(
+        !super::game_focused(game),
+        "Expected a background game fixture"
+    );
+    let size = [240, 160];
+    let from = [45, 100];
+    let to = [90, 60];
+    let target = gesture_target(game, size, from)?;
+    ensure!(
+        target == click_targets(game.hwnd())[0],
+        "Expected the CROSVM fixture child"
+    );
+    // Offset the child within the root to exercise full-frame coordinates -> local coordinates.
+    ensure!(
+        unsafe {
+            SetWindowPos(
+                target,
+                ptr::null_mut(),
+                15,
+                20,
+                180,
+                120,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        } != 0
+    );
+    let drag = WindowGesture::Drag {
+        from,
+        to,
+        duration: Duration::from_millis(64),
+    };
+    ensure!(dispatch_gesture(game, target, size, drag, || true)?);
+    fixture.pump();
+    ensure!(
+        fixture.state.drag_moves.get() == 4
+            && fixture.state.last.get() == [75, 40]
+            && !fixture.state.down.get(),
+        "Background drag did not reach the child's local endpoint with the button released"
+    );
+
+    ensure!(dispatch_gesture(
+        game,
+        target,
+        size,
+        WindowGesture::Zoom {
+            at: from,
+            notches: -2
+        },
+        || true
+    )?);
+    fixture.pump();
+    let [x, y, ..] = super::window_rect(game.hwnd())?;
+    ensure!(
+        fixture.state.wheel_delta.get() == -240
+            && fixture.state.wheel_point.get() == [x + from[0], y + from[1]],
+        "Zoom wheel messages did not carry the signed delta and screen point"
+    );
+
+    let checks = Cell::new(0);
+    ensure!(!dispatch_gesture(game, target, size, drag, || {
+        checks.set(checks.get() + 1);
+        checks.get() <= 3
+    })?);
+    fixture.pump();
+    ensure!(
+        fixture.state.drag_moves.get() == 5
+            && !fixture.state.down.get()
+            && fixture.state.last.get() == [41, 70],
+        "Cancelled drag did not release at its last delivered point"
+    );
+    let clicks = fixture.state.clicks.get();
+    ensure!(dispatch_gesture(game, unrelated.hwnd, size, drag, || true).is_err());
+    ensure!(dispatch_gesture(game, target, [239, 160], drag, || true).is_err());
+    ensure!(
+        dispatch_gesture(
+            game,
+            target,
+            size,
+            WindowGesture::Drag {
+                from,
+                to: [5, 5],
+                duration: Duration::from_millis(64)
+            },
+            || true
+        )
+        .is_err()
+    );
+    fixture.pump();
+    ensure!(
+        fixture.state.clicks.get() == clicks
+            && !fixture.state.down.get()
+            && unrelated.state.clicks.get() == 0
+            && unrelated.state.wheel_delta.get() == 0,
+        "Invalid gestures delivered input to a window"
+    );
+    // Later click calibration checks use the original full-size child.
+    ensure!(
+        unsafe {
+            SetWindowPos(
+                target,
+                ptr::null_mut(),
+                0,
+                0,
+                240,
+                160,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        } != 0
+    );
+    Ok(())
+}
+
 pub fn selftest() -> Result<Value> {
     let mut checks = Vec::new();
     let mut frame = Frame::solid(240, 160, [31, 87, 143]);
@@ -501,6 +639,9 @@ pub fn selftest() -> Result<Value> {
     fixture.pump();
     ensure!(fixture.state.clicks.get() == before_click && unrelated.state.clicks.get() == 0);
     checks.push(json!({"id":"cancellation_and_unrelated_window_veto_before_delivery","pass":true}));
+    background_gestures(&fixture, &unrelated, game)?;
+    checks.push(json!({"id":"background_child_drag_zoom_cancel_and_stale_geometry","pass":true,"global_input_sent":false}));
+    let before_click = fixture.state.clicks.get();
     // The other window has the same original title. Renaming the game after
     // binding must never retarget either capture or clicks to its namesake.
     ensure!(
@@ -637,16 +778,29 @@ pub fn selftest() -> Result<Value> {
         json!({"id":"lost_hotkey_listener_cancels_search","pass":true,"global_input_sent":false}),
     );
     let desktop = super::VirtualDesktop::new()?;
-    let (ids, current) = super::desktop::desktop_ids()?;
+    let ids = desktop.live_ids()?;
+    let count = desktop.count()?;
+    let current = desktop.current_id()?;
     ensure!(
-        desktop.count()? as usize == ids.len() && ids.contains(&current),
-        "COM/registry desktop enumeration mismatch"
+        count > 0
+            && count as usize == ids.len()
+            && ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len()
+            && ids.contains(&current),
+        "Live desktop COM enumeration inconsistent: GetCount={count}, GetDesktops={ids:?}, current={current:?}"
     );
     checks.push(
-        json!({"id":"desktop_com_registry_readonly_enumeration","pass":true,"desktops":ids.len()}),
+        json!({"id":"desktop_com_live_readonly_enumeration","pass":true,"desktops":ids.len()}),
     );
+    // Explorer may not yet have persisted a newly created desktop. Hidden mode
+    // resolves and moves windows through these live COM interfaces.
+    let registry = match super::desktop::desktop_ids() {
+        Ok((saved, active)) => json!({
+            "desktops": saved.len(), "matches_live_ids": saved == ids, "matches_current": active == current
+        }),
+        Err(error) => json!({"error": error.to_string()}),
+    };
     Ok(
-        json!({"kind":"platform-summary","pass":true,"checks":checks,"game_input_sent":false,"desktop_moves":0}),
+        json!({"kind":"platform-summary","pass":true,"checks":checks,"desktop_registry":registry,"game_input_sent":false,"desktop_moves":0}),
     )
 }
 

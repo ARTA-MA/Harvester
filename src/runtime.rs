@@ -19,6 +19,7 @@ use std::{
 use windows_sys::Win32::Foundation::HWND;
 
 mod flow;
+mod home;
 use flow::{ClickResult, FlowIo, Sample, Scan};
 
 #[derive(Clone)]
@@ -56,6 +57,7 @@ impl RuntimeControl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeEvent {
     Running,
+    Step(String),
     Paused(String),
     Reading {
         gold: i64,
@@ -75,7 +77,8 @@ pub enum RuntimeEvent {
 struct Target {
     game: GameWindow,
     capture: WindowCapture,
-    anchor: ClientAnchor,
+    anchor: Option<ClientAnchor>,
+    frame_size: [usize; 2],
 }
 impl Target {
     fn sample_frame(&mut self) -> Result<Frame> {
@@ -84,6 +87,7 @@ impl Target {
             "The selected game window closed. Choose its new window before starting another search"
         );
         let frame = self.capture.frame()?;
+        self.frame_size = [frame.width, frame.height];
         Ok(if frame.height == 1080 {
             frame
         } else {
@@ -97,6 +101,8 @@ struct NativeFlow<'a> {
     control: &'a RuntimeControl,
     clock: Instant,
     check_progress: bool,
+    auto_attack: bool,
+    visible_next: Option<([usize; 2], [i32; 2])>,
     last_frame: Option<Frame>,
     last_input: Option<([i64; 2], [[Frame; 2]; 2])>,
 }
@@ -111,7 +117,22 @@ impl FlowIo for NativeFlow<'_> {
         thread::sleep(Duration::from_secs_f64(seconds));
     }
     fn panel_visible(&mut self) -> Result<bool> {
-        Ok(imaging::loot_boxes(&self.target.sample_frame()?).is_some())
+        let frame = self.target.sample_frame()?;
+        let has_loot = imaging::loot_boxes(&frame).is_some();
+        let size = self.target.frame_size;
+        self.visible_next = has_loot
+            .then(|| crate::home::attack::next_button(&frame))
+            .flatten()
+            .map(|p| {
+                (
+                    size,
+                    [
+                        (p[0] * size[0] as f64) as i32,
+                        (p[1] * size[1] as f64) as i32,
+                    ],
+                )
+            });
+        Ok(has_loot)
     }
     fn sample(&mut self, unchanged: Option<[i64; 2]>) -> Result<Sample> {
         let frame = self.target.sample_frame()?;
@@ -141,20 +162,36 @@ impl FlowIo for NativeFlow<'_> {
                 None
             }
         };
-        if self.check_progress && pair.is_some() {
+        if (self.check_progress || self.auto_attack) && pair.is_some() {
             self.last_frame = Some(frame);
         }
         self.last_input = pair.map(|pair| (pair, crops));
         Ok(Sample::Panel(pair))
     }
     fn progress_base(&self) -> Option<String> {
+        if !self.check_progress {
+            return None;
+        }
         self.last_frame.as_ref().and_then(|frame| {
             let scores = imaging::progress_scores(frame);
             scores.hit().then(|| scores.reason())
         })
     }
     fn click(&mut self, target: usize) -> Result<bool> {
-        platform::dispatch_next(self.target.game, target as HWND, self.target.anchor, || {
+        if let Some((size, at)) = self.visible_next {
+            return platform::dispatch_gesture(
+                self.target.game,
+                target as HWND,
+                size,
+                platform::WindowGesture::Tap(at),
+                || self.control.is_active(),
+            );
+        }
+        let anchor = self
+            .target
+            .anchor
+            .context("Next button is not calibrated")?;
+        platform::dispatch_next(self.target.game, target as HWND, anchor, || {
             self.control.is_active()
         })
     }
@@ -290,6 +327,7 @@ pub fn run(cfg: &Config, ocr: &mut OcrEngine) -> Result<()> {
     println!("[bot] F6 = start/pause, F7 = menu.");
     run_controlled(cfg, ocr, &control, game, |event| match event {
         RuntimeEvent::Running => println!("[bot] RUNNING"),
+        RuntimeEvent::Step(step) => println!("[bot] {step}"),
         RuntimeEvent::Paused(reason) => println!("[bot] paused: {reason}. F6 to resume."),
         RuntimeEvent::Reading { gold, elixir } => println!(
             "[bot] gold={} elixir={}",
@@ -329,7 +367,7 @@ fn search(
     events: &mut impl FnMut(RuntimeEvent),
 ) -> Result<()> {
     cfg.validate_runtime()?;
-    ensure!(cfg.regions.next.is_some(), "Next button is not calibrated");
+    ensure!(!cfg.needs_calibration(), "Next button is not calibrated");
     if control.is_stopped() {
         return Ok(());
     }
@@ -345,6 +383,7 @@ fn search(
     let clock = Instant::now();
     let mut target: Option<Target> = None;
     let mut state = SearchState::default();
+    let mut home = home::Session::new(cfg);
     let mut was_active = false;
     let result = (|| -> Result<()> {
         loop {
@@ -357,6 +396,9 @@ fn search(
                     placement.restore()?;
                 }
                 if was_active {
+                    if let Some(session) = home.as_mut() {
+                        session.interrupted();
+                    }
                     events(RuntimeEvent::Paused("paused by user".into()));
                 }
                 was_active = false;
@@ -373,10 +415,14 @@ fn search(
             );
             if target.is_none() {
                 let mut prepare = || -> Result<Target> {
-                    let anchor = platform::next_anchor(game.hwnd(), &cfg.regions)?;
+                    let anchor = cfg
+                        .needs_next()
+                        .then(|| platform::next_anchor(game.hwnd(), &cfg.regions))
+                        .transpose()?;
                     let target = Target {
                         game,
                         anchor,
+                        frame_size: [0; 2],
                         capture: WindowCapture::new(game.hwnd())?,
                     };
                     if let Some(placement) = placement.as_mut() {
@@ -392,7 +438,8 @@ fn search(
                             placement.restore()?;
                         }
                         events(RuntimeEvent::Paused(format!(
-                            "Could not prepare the selected game window: {error:#}"
+                            "Could not prepare the selected game window ({}): {error:#}",
+                            home::mode(cfg, game)
                         )));
                         was_active = false;
                         platform::beep(500, 400);
@@ -406,10 +453,46 @@ fn search(
                 control,
                 clock,
                 check_progress: cfg.stop_on_progress_base,
+                auto_attack: cfg.auto_attack,
+                visible_next: None,
                 last_frame: None,
                 last_input: None,
             };
-            match inspect_base(&mut io, cfg, &mut state, events)? {
+            let outcome = if let Some(session) = home.as_mut() {
+                let result = session.advance(&mut io, cfg, &mut state, events);
+                if !control.is_active() {
+                    session.interrupted();
+                    continue;
+                }
+                match result {
+                    Ok(Outcome::Pause(reason)) if !session.just_finished() => {
+                        session.interrupted();
+                        Outcome::Pause(format!(
+                            "{} ({}): {reason}",
+                            session.step,
+                            home::mode(cfg, game)
+                        ))
+                    }
+                    Err(error) => {
+                        session.interrupted();
+                        Outcome::Pause(format!(
+                            "{} ({}): {error:#}",
+                            session.step,
+                            home::mode(cfg, game)
+                        ))
+                    }
+                    Ok(other) => other,
+                }
+            } else {
+                match inspect_base(&mut io, cfg, &mut state, events) {
+                    Ok(other) => other,
+                    Err(error) => Outcome::Pause(format!(
+                        "Loot search / read opponent and confirm Next ({}): {error:#}",
+                        home::mode(cfg, game)
+                    )),
+                }
+            };
+            match outcome {
                 Outcome::Continue => {}
                 Outcome::Pause(reason) => {
                     control.pause();

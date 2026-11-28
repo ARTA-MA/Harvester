@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     config::ClientAnchor,
-    platform::{WindowCapture, click_targets, dispatch_next, fixture},
+    platform::{
+        WindowCapture, WindowGesture, click_targets, dispatch_gesture, dispatch_next, fixture,
+        gesture_target,
+    },
 };
 use std::{
     os::windows::process::CommandExt,
@@ -185,6 +188,32 @@ fn hidden_game_stays_attached() -> Result<()> {
             size: [160, 100],
         };
         ensure!(dispatch_next(game, target, anchor, || true)?);
+        expect_color(&mut capture, [48, 48, 48])?;
+        let size = [160, 100];
+        let from = [40, 75];
+        ensure!(gesture_target(game, size, from)? == target);
+        ensure!(dispatch_gesture(
+            game,
+            target,
+            size,
+            WindowGesture::Drag {
+                from,
+                to: [40, 20],
+                duration: Duration::from_millis(300)
+            },
+            || true
+        )?);
+        expect_color(&mut capture, [31, 87, 143])?;
+        ensure!(dispatch_gesture(
+            game,
+            target,
+            size,
+            WindowGesture::Zoom {
+                at: from,
+                notches: -1
+            },
+            || true
+        )?);
         expect_color(&mut capture, [48, 48, 48])?;
         expect_color(&mut WindowCapture::new(controller.hwnd())?, [31, 87, 143])?;
 

@@ -3,6 +3,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttackType {
+    #[default]
+    SingleEdge,
+    AroundTheBase,
+}
+
+impl AttackType {
+    pub const ALL: [Self; 2] = [Self::SingleEdge, Self::AroundTheBase];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SingleEdge => "Single Edge",
+            Self::AroundTheBase => "Around the Base",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientAnchor {
     pub point: [i32; 2],
@@ -52,6 +71,11 @@ pub struct Config {
     pub panel_timeout: f64,
     pub min_skip_interval: f64,
     pub require: String,
+    pub auto_attack: bool,
+    #[serde(default)]
+    pub attack_type: AttackType,
+    pub auto_wall_upgrades: bool,
+    pub wall_storage_percent: u8,
     pub stop_on_progress_base: bool,
     pub stay_visible: bool,
     pub ocr_backend: String,
@@ -72,6 +96,10 @@ impl Default for Config {
             panel_timeout: 20.0,
             min_skip_interval: 0.0,
             require: "either".into(),
+            auto_attack: false,
+            attack_type: AttackType::default(),
+            auto_wall_upgrades: false,
+            wall_storage_percent: 90,
             stop_on_progress_base: true,
             stay_visible: false,
             ocr_backend: "auto".into(),
@@ -87,6 +115,12 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub fn needs_next(&self) -> bool {
+        self.auto_attack || !self.auto_wall_upgrades
+    }
+    pub fn needs_calibration(&self) -> bool {
+        self.needs_next() && self.regions.next.is_none() && self.regions.next_client.is_none()
+    }
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -101,7 +135,9 @@ impl Config {
                 .map(|r| r.as_object().is_some_and(|v| v.contains_key("next")))
                 .unwrap_or(true);
             for (key, value) in object {
-                defaults[key] = value.clone();
+                if key != "wall_upgrade_limit" {
+                    defaults[key] = value.clone();
+                }
             }
             let mut cfg: Self = serde_json::from_value(defaults)
                 .context("Invalid setting type or incomplete regions object")?;
@@ -113,6 +149,9 @@ impl Config {
         fs::write(path, serde_json::to_string_pretty(&self.as_json())?).context("Save config")
     }
     pub fn validate_runtime(&self) -> Result<()> {
+        if !(1..=100).contains(&self.wall_storage_percent) {
+            bail!("Wall storage threshold must be between 1 and 100 percent");
+        }
         for (name, value) in [
             ("settle_delay", self.settle_delay),
             ("stable_span", self.stable_span),
@@ -209,6 +248,9 @@ mod tests {
             r#"{"min_gold":2000000,"custom":42,"regions":{"next":[-12,20],"x":3}}"#,
         )?;
         let mut c = Config::load(&p)?;
+        assert!(!c.auto_attack && !c.auto_wall_upgrades && c.needs_next());
+        assert_eq!(c.attack_type, AttackType::SingleEdge);
+        assert_eq!(c.wall_storage_percent, 90);
         assert_eq!(c.panel_timeout, 20.0);
         c.panel_timeout = 4.5;
         assert_eq!(c.min_elixir, 1_500_000);
@@ -221,6 +263,33 @@ mod tests {
         assert!(c.regions.extra.is_empty());
         fs::write(&p, "{")?;
         assert!(Config::load(&p).is_err());
+        Ok(())
+    }
+    #[test]
+    fn wall_only_runs_without_next_and_both_opt_ins_survive_saving() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.json");
+        let mut cfg = Config::default();
+        for (attack, walls, needs_next) in [
+            (false, false, true),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            cfg.auto_attack = attack;
+            cfg.auto_wall_upgrades = walls;
+            assert_eq!(cfg.needs_calibration(), needs_next);
+        }
+        cfg.wall_storage_percent = 4;
+        cfg.attack_type = AttackType::AroundTheBase;
+        cfg.save(&path)?;
+        let saved = Config::load(&path)?;
+        assert!(saved.auto_attack && saved.auto_wall_upgrades);
+        assert_eq!(saved.attack_type, AttackType::AroundTheBase);
+        assert_eq!(saved.as_json()["attack_type"], "around_the_base");
+        assert_eq!(saved.wall_storage_percent, 4);
+        cfg.wall_storage_percent = 0;
+        assert!(cfg.validate_runtime().is_err());
         Ok(())
     }
     #[test]

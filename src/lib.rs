@@ -1,4 +1,6 @@
 pub mod config;
+#[cfg(windows)]
+mod home;
 pub mod imaging;
 pub mod logic;
 pub mod ocr;

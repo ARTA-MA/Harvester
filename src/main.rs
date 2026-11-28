@@ -25,7 +25,7 @@ use std::{
 #[command(
     name = "Harvester",
     version,
-    about = "Offline loot OCR and Windows search-screen inspector"
+    about = "Home Village loot search, Auto Attack and Auto Wall Upgrades on Windows"
 )]
 struct Args {
     /// Open the graphical dashboard (default).
@@ -207,7 +207,7 @@ fn calibrate(cfg: &mut Config, path: &Path) -> Result<()> {
 }
 fn guide() {
     println!(
-        "=== Harvester setup ===\n1. Open the game in Google Play Games. Choose its window in Harvester Settings.\n2. Enter multiplayer search in the game. In Harvester's Attack tab, select Calibrate Next, then click the center of Next in the game. This click skips the current base.\n3. On Home, set the minimum gold and elixir and start the search. In the console runner, F6 starts or pauses and F7 stops.\n4. Harvester reads and clicks the selected window while you use other apps. Three agreeing reads trigger a decision. Settings lets you choose how long to wait for loot values."
+        "=== Harvester setup ===\n1. Open Clash of Clans in Google Play Games and choose its window in Harvester Settings.\n2. For loot search or Auto Attack, enter multiplayer search and select Calibrate Next in the Attack tab. Click the center of Next in the game to record the position and skip the current base.\n3. Choose loot thresholds and the optional Auto Attack and Auto Wall Upgrades on Home. Set the storage percentage that triggers wall upgrades. Start automation in Home Village, or start a loot-only search on an opponent.\n4. Start, Pause and Stop are available on Home. In the console runner, F6 starts or pauses and F7 stops."
     );
 }
 fn menu(mut cfg: Config, path: &Path) -> Result<()> {
@@ -218,7 +218,9 @@ fn menu(mut cfg: Config, path: &Path) -> Result<()> {
             format_number(cfg.min_gold),
             format_number(cfg.min_elixir),
             cfg.require,
-            if cfg.regions.next.is_some() {
+            if !cfg.needs_next() {
+                "unused for walls"
+            } else if !cfg.needs_calibration() {
                 "set"
             } else {
                 "NOT CALIBRATED"
@@ -267,7 +269,7 @@ fn menu(mut cfg: Config, path: &Path) -> Result<()> {
                     println!("Choose the game window in dashboard Settings first.");
                     continue;
                 }
-                if choice == "5" && cfg.regions.next.is_none() {
+                if choice == "5" && cfg.needs_calibration() {
                     println!("Calibrate first (option 2).");
                     continue;
                 }
@@ -340,7 +342,7 @@ fn dispatch(args: Args) -> Result<()> {
         !cfg.window_title.trim().is_empty(),
         "Open Harvester and choose the game window in Settings first."
     );
-    if cfg.regions.next.is_none() {
+    if cfg.needs_calibration() {
         anyhow::bail!("regions.next is not set. Run with --calibrate or --menu");
     }
     cfg.validate_runtime()?;

@@ -223,6 +223,18 @@ impl OcrEngine {
     pub fn read_raw(&mut self, crop: &Frame) -> Result<Read> {
         self.read_logits(&imaging::prep(crop, false))
     }
+
+    pub(crate) fn read_verified_number(&mut self, crop: &Frame) -> Result<Option<i64>> {
+        let raw = self.read_raw(crop)?;
+        let binary = self.read_logits(&imaging::prep(crop, true))?;
+        Ok(
+            if raw.value == binary.value || (raw.confidence >= 0.92 && binary.confidence < 0.75) {
+                raw.value
+            } else {
+                None
+            },
+        )
+    }
     pub fn read_one(&mut self, crop: &Frame, kind: &str, narrow: Option<&Frame>) -> Result<Read> {
         let color = imaging::color_mask(crop, kind);
         let mut runs = vec![

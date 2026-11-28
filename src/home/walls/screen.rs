@@ -1,0 +1,509 @@
+use super::{HomeIo, Resource};
+use crate::{
+    home::vision::{self, Hit},
+    imaging::Frame,
+};
+use anyhow::{Result, anyhow, ensure};
+
+pub(super) type Rect = [f64; 4];
+type Point = [f64; 2];
+
+macro_rules! asset {
+    ($name:literal) => {
+        include_bytes!(concat!("../../../assets/home/walls/", $name, ".png"))
+    };
+}
+
+fn find(f: &Frame, asset: &'static [u8], roi: Rect) -> Option<Hit> {
+    vision::find(f, asset, roi.map(|n| n.clamp(0., 1.)), 0.87)
+}
+
+pub(super) fn build(f: &Frame) -> Option<Point> {
+    find(f, asset!("build"), [0.8, 0.80, 1., 1.]).map(|h| h.center)
+}
+pub(super) fn header(f: &Frame) -> Option<Hit> {
+    find(f, asset!("list-header"), [0.66, 0., 0.98, 0.17])
+}
+pub(super) fn close_list(f: &Frame) -> Option<Point> {
+    header(f)?;
+    find(f, asset!("list-close"), [0.91, 0., 1., 0.17]).map(|h| h.center)
+}
+pub(super) fn selected(f: &Frame) -> bool {
+    find(f, asset!("selection"), [0.08, 0.55, 0.72, 0.84]).is_some()
+}
+pub(super) fn dialog(f: &Frame) -> bool {
+    find(f, asset!("dialog-title"), [0.13, 0., 0.78, 0.24]).is_some()
+}
+pub(super) fn goblin(f: &Frame) -> bool {
+    find(f, asset!("goblin"), [0.45, 0.12, 0.87, 0.47]).is_some()
+}
+pub(super) fn need(f: &Frame) -> bool {
+    find(f, asset!("need"), [0.14, 0.09, 0.9, 0.73]).is_some()
+}
+
+fn bounds(f: &Frame, roi: Rect) -> [i32; 4] {
+    let [x0, y0, x1, y1] = roi.map(|n| n.clamp(0., 1.));
+    [
+        (x0 * f.width as f64).floor() as i32,
+        (y0 * f.height as f64).floor() as i32,
+        (x1 * f.width as f64).ceil() as i32,
+        (y1 * f.height as f64).ceil() as i32,
+    ]
+}
+
+// Locate the edges of the white numerals inside the known game price field.
+// Surrounding a number with a changing amount of empty bar hurts CTC recognition.
+fn number(io: &mut impl HomeIo, f: &Frame, roi: Rect) -> Result<i64> {
+    let crop = f.crop(bounds(f, roi))?;
+    read_digits(io, &crop)
+}
+
+fn read_digits(io: &mut impl HomeIo, crop: &Frame) -> Result<i64> {
+    let (mut x0, mut y0, mut x1, mut y1) = (crop.width, crop.height, 0, 0);
+    for (i, &[b, g, r]) in crop.bgr.as_chunks::<3>().0.iter().enumerate() {
+        if r.min(g).min(b) > 213 && r.max(g).max(b) - r.min(g).min(b) < 38 {
+            let (x, y) = (i % crop.width, i / crop.width);
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+    }
+    ensure!(
+        x1 >= x0 && y1 > y0 + 2,
+        "price or balance digits are unreadable"
+    );
+    let trimmed = crop.crop([
+        x0.saturating_sub(2) as i32,
+        y0.saturating_sub(2) as i32,
+        (x1 + 3) as i32,
+        (y1 + 3) as i32,
+    ])?;
+    io.number(&trimmed)?
+        .filter(|n| (0..=2_000_000_000).contains(n))
+        .ok_or_else(|| anyhow!("resource number could not be verified"))
+}
+
+pub(super) fn balances(io: &mut impl HomeIo, f: &Frame) -> Result<[i64; 2]> {
+    let mut result = [0; 2];
+    for (i, png) in [
+        asset!("hud-gold").as_slice(),
+        asset!("hud-elixir").as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let h = find(f, png, [0.53, 0., 1., 0.30])
+            .ok_or_else(|| anyhow!("{} storage icon is missing", Resource::ALL[i].name()))?;
+        let [x, y] = h.center;
+        let [w, height] = h.size;
+        result[i] = number(
+            io,
+            f,
+            [
+                x - 5.6 * w,
+                y - height * 0.27,
+                x - w * 0.62,
+                y + height * 0.27,
+            ],
+        )?;
+    }
+    Ok(result)
+}
+
+pub(super) fn home(f: &Frame) -> bool {
+    let hud = [0.82, 0., 1., 0.34];
+    build(f).is_some()
+        && (find(f, asset!("home-dark"), hud).is_some()
+            || (find(f, asset!("hud-gold"), hud).is_some()
+                && find(f, asset!("hud-elixir"), hud).is_some()))
+}
+
+// Home Village storage fills from the icon on the right toward the left.
+// Sample the solid strips above and below the number, using each icon as the
+// anchor so window chrome and HUD scale move both ends together.
+pub(super) fn storage_fill(f: &Frame) -> Result<[u8; 2]> {
+    let mut fill = [0; 2];
+    for (index, png) in [
+        asset!("hud-gold").as_slice(),
+        asset!("hud-elixir").as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hit = find(f, png, [0.53, 0., 1., 0.30])
+            .ok_or_else(|| anyhow!("{} storage bar is missing", Resource::ALL[index].name()))?;
+        let mut colored = 0;
+        let mut recognized = 0;
+        for n in 0..100 {
+            let x = hit.center[0] + (-5.78 + (f64::from(n) + 0.5) * 5.29 / 100.) * hit.size[0];
+            let mut color = 0;
+            let mut empty = 0;
+            for dy in [-0.26, -0.22, 0.24, 0.28] {
+                let px = (x * f.width as f64) as usize;
+                let py = ((hit.center[1] + dy * hit.size[1]) * f.height as f64) as usize;
+                ensure!(
+                    px < f.width && py < f.height,
+                    "Storage bar outside the captured window"
+                );
+                let at = (py * f.width + px) * 3;
+                let [b, g, r] = [f.bgr[at], f.bgr[at + 1], f.bgr[at + 2]];
+                let filled = if index == 0 {
+                    r > 142 && g > 95 && g.saturating_sub(b) > 50 && r >= g
+                } else {
+                    r > 110 && b.saturating_sub(g) > 40 && r.saturating_sub(g) > 48
+                };
+                color += usize::from(filled);
+                empty +=
+                    usize::from(r.max(g).max(b) - r.min(g).min(b) < 35 && (35..195).contains(&r));
+            }
+            colored += u8::from(color >= 2);
+            recognized += usize::from(color >= 2 || empty >= 2);
+        }
+        ensure!(
+            recognized >= 90,
+            "Could not read the {} storage fill",
+            Resource::ALL[index].name()
+        );
+        fill[index] = colored;
+    }
+    Ok(fill)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct List {
+    pub body: Rect,
+    row_height: f64,
+}
+impl List {
+    pub fn locate(f: &Frame) -> Result<Self> {
+        let h = header(f).ok_or_else(|| anyhow!("Buildings & Heroes list header is missing"))?;
+        let [x, y] = h.center;
+        let [w, height] = h.size;
+        // Bounds come from the list header so HUD shifts, window chrome and
+        // changes between windowed and borderless modes track the active panel.
+        Ok(Self {
+            body: [
+                (x - w * 1.06).max(0.),
+                y + height * 1.25,
+                (x + w * 1.02).min(1.),
+                (y + height * 28.9).min(0.92),
+            ],
+            row_height: height * 2.63,
+        })
+    }
+
+    pub fn rows(&self, f: &Frame) -> Vec<Hit> {
+        let [left, top, right, bottom] = self.body;
+        let width = right - left;
+        // Only the start of a row title can be "Wall". Farther right, the
+        // "Ward" in "Grand Warden" can match this small label.
+        let mut regions = vec![[left + width * 0.13, top, left + width * 0.31, bottom]];
+        let mut rows = Vec::new();
+        while let Some(roi) = regions.pop() {
+            if let Some(h) = find(f, asset!("wall-label"), roi) {
+                let [_, y] = h.center;
+                let gap = h.size[1] * 0.67;
+                if y - gap > roi[1] + gap {
+                    regions.push([roi[0], roi[1], roi[2], y - gap]);
+                }
+                if y + gap < roi[3] - gap {
+                    regions.push([roi[0], y + gap, roi[2], roi[3]]);
+                }
+                if y + self.row_height * 0.49 < bottom {
+                    rows.push(h);
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.center[1].total_cmp(&b.center[1]));
+        rows
+    }
+
+    pub fn cost(&self, io: &mut impl HomeIo, f: &Frame, row: &Hit) -> Result<i64> {
+        let [left, _, right, _] = self.body;
+        let y = row.center[1];
+        let badge_region = [
+            left + (right - left) * 0.86,
+            y,
+            right,
+            y + self.row_height * 0.65,
+        ];
+        let badge = [
+            (Resource::Gold, asset!("row-gold").as_slice()),
+            (Resource::Elixir, asset!("row-elixir").as_slice()),
+        ]
+        .into_iter()
+        .find_map(|(resource, icon)| {
+            vision::find(f, icon, badge_region, 0.81).filter(|h| {
+                currency(
+                    f,
+                    h.center[0],
+                    h.center[1],
+                    h.size[0] * 0.17,
+                    h.size[1] * 0.17,
+                ) == Some(resource)
+            })
+        })
+        .ok_or_else(|| anyhow!("Wall row has no recognized gold or elixir price"))?;
+        let [x, y] = badge.center;
+        let [w, h] = badge.size;
+        let mut price = f.crop(bounds(
+            f,
+            [
+                left + (right - left) * 0.48,
+                y - h * 0.48,
+                x - w * 0.52,
+                y + h * 0.45,
+            ],
+        ))?;
+        normalize_red_price(&mut price);
+        let cost = read_digits(io, &price)?;
+        ensure!(cost > 0, "zero wall price is ambiguous");
+        Ok(cost)
+    }
+
+    pub fn section(&self, f: &Frame) -> bool {
+        find(f, asset!("section"), self.body).is_some()
+            || find(f, asset!("suggested-upgrades"), self.body).is_some()
+    }
+    pub fn empty_tail(&self, f: &Frame) -> bool {
+        let [left, _, right, bottom] = self.body;
+        let roi = [
+            left + (right - left) * 0.12,
+            bottom - self.row_height * 0.75,
+            right - (right - left) * 0.09,
+            bottom - self.row_height * 0.12,
+        ];
+        let [x0, y0, x1, y1] = bounds(f, roi);
+        let mut count = 0;
+        let mut dark_panel = 0;
+        for y in (y0..y1).step_by(4) {
+            for x in (x0..x1).step_by(4) {
+                let i = (y as usize * f.width + x as usize) * 3;
+                let [b, g, r] = [f.bgr[i], f.bgr[i + 1], f.bgr[i + 2]];
+                // Empty space between and below the solid brown entry cards.
+                dark_panel += usize::from(
+                    (35..=82).contains(&b)
+                        && (48..=93).contains(&g)
+                        && (65..=116).contains(&r)
+                        && r > g
+                        && g > b,
+                );
+                count += 1;
+            }
+        }
+        count > 20 && dark_panel * 100 > count * 98
+    }
+    pub fn stamp(&self, f: &Frame) -> Vec<[u8; 3]> {
+        let [x0, y0, x1, y1] = bounds(f, self.body);
+        let mut samples = Vec::with_capacity(48 * 96);
+        for y in 0..96 {
+            for x in 0..48 {
+                let ix = x0 + ((2 * x + 1) * (x1 - x0)) / 96;
+                let iy = y0 + ((2 * y + 1) * (y1 - y0)) / 192;
+                let i = (iy as usize * f.width + ix as usize) * 3;
+                samples.push([f.bgr[i], f.bgr[i + 1], f.bgr[i + 2]]);
+            }
+        }
+        samples
+    }
+    // One bit per sampled column records the white type in each list row.
+    // A vertical translation with matching strokes proves the pages overlap,
+    // even when the village animates or a scrollbar moves outside the text.
+    fn text_rows(&self, f: &Frame) -> Vec<u64> {
+        let [left, top, right, bottom] = self.body;
+        let width = right - left;
+        // Building names stay fixed while construction timers tick and prices animate.
+        let [x0, y0, x1, y1] = bounds(f, [left + width * 0.16, top, left + width * 0.67, bottom]);
+        (y0..y1)
+            .map(|y| {
+                let mut bits = 0u64;
+                for x in 0..64 {
+                    let px = x0 + ((x1 - x0) * (x * 2 + 1)) / 128;
+                    let i = (y as usize * f.width + px as usize) * 3;
+                    if f.bgr[i..i + 3].iter().all(|c| *c > 210) {
+                        bits |= 1 << x;
+                    }
+                }
+                bits
+            })
+            .collect()
+    }
+    pub fn overlaps(&self, first: &Frame, next: &Frame, down: bool) -> bool {
+        if first.width != next.width || first.height != next.height {
+            return false;
+        }
+        let mut a = self.text_rows(first);
+        let mut b = self.text_rows(next);
+        if !down {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let min_rows = (self.row_height * first.height as f64 * 0.72).ceil() as usize;
+        (1..a.len().saturating_sub(min_rows)).any(|shift| {
+            let mut different = 0;
+            let mut strokes = 0;
+            for (&x, &y) in a[shift..].iter().zip(&b).step_by(3) {
+                different += (x ^ y).count_ones();
+                strokes += (x | y).count_ones();
+            }
+            strokes >= 30 && different * 100 < strokes * 26
+        })
+    }
+    pub fn scroll(&self, io: &mut impl HomeIo, down: bool, distance: f64) -> Result<()> {
+        let [left, top, right, bottom] = self.body;
+        let x = left + (right - left) * 0.89;
+        let middle = (top + bottom) * 0.5;
+        let offset = (bottom - top) * distance * if down { 0.5 } else { -0.5 };
+        io.drag(
+            [x, middle + offset],
+            [x, middle - offset],
+            std::time::Duration::from_millis(165),
+        )
+    }
+}
+
+// Either currency can display red numerals for an unaffordable price.
+fn normalize_red_price(crop: &mut Frame) {
+    fn red([b, g, r]: [u8; 3]) -> bool {
+        r > 155 && r.saturating_sub(g) > 70 && r.saturating_sub(b) > 70
+    }
+    let pixels = crop.bgr.as_chunks::<3>().0;
+    let red_count = pixels.iter().filter(|&&p| red(p)).count();
+    let white_count = pixels.iter().filter(|p| p.iter().all(|&c| c > 213)).count();
+    if red_count > white_count.max(8) {
+        for p in crop.bgr.as_chunks_mut::<3>().0 {
+            let shade = if red(*p) { 255 } else { 0 };
+            *p = [shade; 3];
+        }
+    }
+}
+
+pub(super) fn same(a: &[[u8; 3]], b: &[[u8; 3]]) -> bool {
+    let changed = a
+        .iter()
+        .zip(b)
+        .filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 18))
+        .count();
+    changed * 100 < a.len() * 2
+}
+
+// Cost badges are sampled inside their circular interiors. A ring or gem has
+// neither the gold nor the elixir chroma profile.
+fn currency(f: &Frame, x: f64, y: f64, rx: f64, ry: f64) -> Option<Resource> {
+    let [x0, y0, x1, y1] = bounds(f, [x - rx, y - ry, x + rx, y + ry]);
+    let (mut gold, mut elixir, mut total) = (0, 0, 0);
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let i = (yy as usize * f.width + xx as usize) * 3;
+            let (b, g, r) = (
+                u16::from(f.bgr[i]),
+                u16::from(f.bgr[i + 1]),
+                u16::from(f.bgr[i + 2]),
+            );
+            gold += u32::from(r > 175 && g > 110 && b + 55 < g && g + 65 >= r);
+            elixir += u32::from(r > 135 && b > 130 && r > g + 48 && b > g + 43);
+            total += 1;
+        }
+    }
+    if total < 4 {
+        return None;
+    }
+    if gold * 10 > total * 6 {
+        Some(Resource::Gold)
+    } else if elixir * 10 > total * 6 {
+        Some(Resource::Elixir)
+    } else {
+        None
+    }
+}
+
+pub(super) fn offers(
+    io: &mut impl HomeIo,
+    f: &Frame,
+    balances: [i64; 2],
+    cost: i64,
+) -> Result<Vec<(Resource, Point)>> {
+    ensure!(selected(f), "single Wall level heading is missing");
+    let mut region = [0.05, 0.72, 0.9, 1.];
+    let mut options = Vec::new();
+    // Search either side of the best-matching hammer. The two tiles may
+    // have identical artwork and their order changes with screen layout.
+    let first = find(f, asset!("hammer"), region)
+        .ok_or_else(|| anyhow!("no wall upgrade hammer is visible"))?;
+    let mut hits = Vec::new();
+    let cut = first.center[0];
+    let half = first.size[0] * 0.55;
+    let full = region;
+    region[2] = cut - half;
+    if region[2] > region[0]
+        && let Some(h) = find(f, asset!("hammer"), region)
+    {
+        hits.push(h);
+    }
+    region = [cut + half, full[1], full[2], full[3]];
+    if region[2] > region[0]
+        && let Some(h) = find(f, asset!("hammer"), region)
+    {
+        hits.push(h);
+    }
+    hits.push(first);
+    for h in hits {
+        let [x, y] = h.center;
+        let [w, height] = h.size;
+        if let Some(r) = currency(f, x + w * 0.63, y - height * 0.70, w * 0.055, height * 0.07) {
+            // Red cost numerals indicate an unavailable resource. The balance
+            // read independently determines affordability for the row's cost.
+            if r.balance(balances) >= cost {
+                let n = number(
+                    io,
+                    f,
+                    [
+                        x - w * 0.72,
+                        y - height * 0.91,
+                        x + w * 0.49,
+                        y - height * 0.49,
+                    ],
+                )?;
+                ensure!(
+                    n == cost,
+                    "{} hammer price {n} differs from the Wall list price {cost}",
+                    r.name()
+                );
+            }
+            options.push((r, h.center));
+        }
+    }
+    Ok(options)
+}
+
+pub(super) fn confirm(
+    io: &mut impl HomeIo,
+    f: &Frame,
+    expected: Resource,
+    cost: i64,
+) -> Result<Point> {
+    ensure!(dialog(f), "Upgrade Wall dialog title is missing");
+    let h = find(f, asset!("confirm"), [0.40, 0.58, 0.91, 0.95])
+        .ok_or_else(|| anyhow!("green Confirm button is missing"))?;
+    let [x, y] = h.center;
+    let [w, height] = h.size;
+    ensure!(
+        currency(f, x + w * 0.82, y + height * 2.02, w * 0.065, height * 0.22) == Some(expected),
+        "wall confirmation currency changed"
+    );
+    let displayed = number(
+        io,
+        f,
+        [
+            x - w * 1.00,
+            y + height * 1.34,
+            x + w * 0.52,
+            y + height * 2.58,
+        ],
+    )?;
+    ensure!(
+        displayed == cost,
+        "wall confirmation price {displayed} differs from selected price {cost}"
+    );
+    Ok(h.center)
+}

@@ -123,17 +123,16 @@ impl View {
             self.hitbox(r, Action::Select(choice));
         }
     }
-    fn toggle(&mut self, m: &Dashboard, y: f32, label: &str, on: bool, action: Action) {
-        let row = R::new(31., y, W - 62., 38.);
+    fn toggle(&mut self, m: &Dashboard, row: Rect, label: &str, on: bool, action: Action) {
         self.fill(row, 5., ROW);
         self.text(
-            R::new(39., y, W - 132., 38.),
+            R::new(row.x + 8., row.y, row.w - 54., row.h),
             label,
             13.,
             Align::Left,
             MUTED,
         );
-        let r = R::new(W - 77., y + 11., 30., 16.);
+        let r = R::new(row.x + row.w - 42., row.y + (row.h - 16.) / 2., 30., 16.);
         self.fill(r, 8., if on { TEAL } else { INSET });
         self.border(r, 8., if m.busy() { DIM } else { CYAN }, 1.);
         self.fill(
@@ -276,8 +275,10 @@ impl View {
                 "Choose your game window in Settings first.",
                 "CHOOSE GAME WINDOW",
             )
-        } else if m.cfg.regions.next.is_none() {
+        } else if m.cfg.needs_calibration() {
             ("Calibrate the game's Next button in Attack.", "OPEN ATTACK")
+        } else if m.cfg.auto_attack || m.cfg.auto_wall_upgrades {
+            ("Start with Home Village open in the game.", "START")
         } else {
             (m.cfg.window_title.as_str(), "START")
         };
@@ -290,10 +291,56 @@ impl View {
         );
         self.slider(m, 240., "Minimum gold", Field::Gold, m.cfg.min_gold);
         self.slider(m, 283., "Minimum elixir", Field::Elixir, m.cfg.min_elixir);
+        self.toggle(
+            m,
+            R::new(30., 330., 164., 32.),
+            "Auto Attack",
+            m.cfg.auto_attack,
+            Action::AutoAttack,
+        );
+        self.toggle(
+            m,
+            R::new(200., 330., W - 230., 32.),
+            "Auto Wall Upgrades",
+            m.cfg.auto_wall_upgrades,
+            Action::AutoWalls,
+        );
+        self.text(
+            R::new(31., 363., 162., 18.),
+            "Attack type",
+            12.,
+            Align::Left,
+            MUTED,
+        );
+        self.picker(
+            m,
+            R::new(30., 381., 164., 25.),
+            m.cfg.attack_type.label(),
+            Choice::AttackType,
+        );
+        let threshold = R::new(200., 381., W - 230., 25.);
+        self.text(
+            R::new(threshold.x + 1., 363., threshold.w - 2., 18.),
+            "Wall trigger (% full)",
+            12.,
+            Align::Left,
+            MUTED,
+        );
+        self.fill(threshold, 3., INPUT);
+        self.text(
+            R::new(W - 114., threshold.y, 78., threshold.h),
+            m.cfg.wall_storage_percent.to_string(),
+            13.,
+            Align::Right,
+            if m.busy() { DIM } else { CYAN },
+        );
+        if !m.busy() {
+            self.hitbox(threshold, Action::Edit(Field::WallStorage));
+        }
         if m.searching() {
             self.button(
                 m,
-                R::new(30., 340., 254., 40.),
+                R::new(30., 411., 254., 32.),
                 m.main_button(),
                 Action::Start,
                 true,
@@ -301,7 +348,7 @@ impl View {
             );
             self.button(
                 m,
-                R::new(294., 340., W - 324., 40.),
+                R::new(294., 411., W - 324., 32.),
                 "STOP",
                 Action::Stop,
                 false,
@@ -310,7 +357,7 @@ impl View {
         } else {
             self.button(
                 m,
-                R::new(30., 340., W - 60., 40.),
+                R::new(30., 411., W - 60., 32.),
                 button,
                 Action::Start,
                 true,
@@ -320,21 +367,22 @@ impl View {
         let has_note = !m.note.is_empty()
             && matches!(
                 m.status.as_str(),
-                "Paused" | "Save failed" | "Needs attention" | "Check settings"
+                "Paused" | "Running" | "Save failed" | "Needs attention" | "Check settings"
             );
         if has_note {
-            let r = R::new(32., 384., W - 64., 21.);
+            let r = R::new(32., 444., W - 64., 19.);
             self.text(r, &m.note, 12., Align::Center, MUTED);
             self.hitbox(r, Action::Tab(Tab::Activity));
+        } else {
+            self.text(
+                R::new(31., 444., W - 62., 19.),
+                "CURRENT SESSION",
+                12.5,
+                Align::Center,
+                CYAN,
+            );
         }
-        self.text(
-            R::new(31., if has_note { 405. } else { 395. }, W - 62., 29.),
-            "CURRENT SESSION",
-            12.5,
-            Align::Center,
-            CYAN,
-        );
-        self.fill(R::new(30., 441., W - 60., 121.), 12., INSET);
+        self.fill(R::new(30., 464., W - 60., 102.), 10., INSET);
         for (i, (label, v, color)) in [
             (
                 "GOLD",
@@ -353,11 +401,11 @@ impl View {
         .into_iter()
         .enumerate()
         {
-            let y = 450. + i as f32 * 20.5;
+            let y = 467. + i as f32 * 19.;
             self.text(R::new(46., y, 150., 20.), label, 12.3, Align::Left, TEXT);
             self.text(R::new(180., y, W - 228., 20.), v, 12.6, Align::Right, color);
         }
-        self.hitbox(R::new(30., 512., W - 60., 25.), Action::Tab(Tab::Activity));
+        self.hitbox(R::new(30., 524., W - 60., 19.), Action::Tab(Tab::Activity));
     }
     fn settings(&mut self, m: &Dashboard) {
         self.text(
@@ -391,7 +439,7 @@ impl View {
         if m.game.is_none() {
             self.text(
                 R::new(32., 193., W - 64., 20.),
-                "Then open Attack to calibrate the Next button.",
+                "Loot searches and Auto Attack use Next calibration.",
                 12.5,
                 Align::Left,
                 MUTED,
@@ -428,7 +476,7 @@ impl View {
         );
         self.toggle(
             m,
-            311.,
+            R::new(31., 311., W - 62., 38.),
             "Pause on progress bases",
             m.cfg.stop_on_progress_base,
             Action::Progress,
@@ -538,7 +586,7 @@ impl View {
         self.icon(Icon::Target, R::new(46., 328., 32., 32.), CYAN);
         self.text(
             R::new(97., 311., W - 146., 29.),
-            if m.cfg.regions.next.is_some() {
+            if m.cfg.regions.next.is_some() || m.cfg.regions.next_client.is_some() {
                 "Saved calibration"
             } else {
                 "Calibration needed"

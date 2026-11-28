@@ -142,7 +142,9 @@ try {
         $configHash = (Get-FileHash -LiteralPath $runnerConfig -Algorithm SHA256).Hash
         if ($configSource.Count -ne 1 -or $configSource[0].sha256 -ine $configHash -or (Get-FileHash -LiteralPath (Join-Path $root 'config.example.json') -Algorithm SHA256).Hash -ine $configHash) { throw 'Packaged settings differ from the tracked configuration template' }
         $defaults = Get-Content -LiteralPath $runnerConfig -Raw | ConvertFrom-Json
+        if ($defaults.attack_type -cne 'single_edge') { throw 'Expected the Single Edge attack type by default' }
         if ($defaults.window_title -cne '' -or $defaults.min_gold -ne 2000000 -or $defaults.min_elixir -ne 2000000 -or $defaults.max_skips -ne 200) { throw 'Expected an unselected window and the default loot thresholds and skip limit' }
+        if ($defaults.auto_attack -isnot [bool] -or $defaults.auto_attack -or $defaults.auto_wall_upgrades -isnot [bool] -or $defaults.auto_wall_upgrades -or $defaults.wall_storage_percent -ne 90) { throw 'Expected independent opt-ins disabled and a 90 percent wall storage trigger' }
         if ($defaults.panel_timeout -ne 20) { throw 'Expected a default loot detection timeout of 20 seconds' }
         if ($null -eq $defaults.regions -or $null -eq $defaults.regions.PSObject.Properties['next'] -or $null -ne $defaults.regions.next -or $null -ne $defaults.regions.next_client) { throw 'Packaged configuration must start uncalibrated' }
         Run-Check 'uncalibrated-runner' @('--run','--config',$runnerConfig) 1

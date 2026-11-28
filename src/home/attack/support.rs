@@ -1,0 +1,719 @@
+use super::{AttackSession, HomeIo, Point, Region, battle_hud, return_button, troops};
+use crate::{home::vision, imaging::Frame};
+use anyhow::{Context, Result, ensure};
+use std::time::{Duration, Instant};
+
+const TOTEM: &[u8] = include_bytes!("../../../assets/home/attack/support/totem.png");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Hero,
+    Siege,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    center: Point,
+    // The card's observed width as a fraction of the full frame.
+    width: f64,
+    height: f64,
+}
+
+impl Slot {
+    fn at(self, dx: f64, dy: f64) -> Point {
+        [
+            self.center[0] + dx * self.width,
+            self.center[1] + dy * self.height,
+        ]
+    }
+
+    fn sample(self, f: &Frame, dx: f64, dy: f64) -> [u8; 3] {
+        let [x, y] = self.at(dx, dy);
+        let x = (x * f.width as f64).round().clamp(0., (f.width - 1) as f64) as usize;
+        let y = (y * f.height as f64)
+            .round()
+            .clamp(0., (f.height - 1) as f64) as usize;
+        let i = (y * f.width + x) * 3;
+        [f.bgr[i], f.bgr[i + 1], f.bgr[i + 2]]
+    }
+
+    fn faded(self, f: &Frame) -> bool {
+        let mut grey = 0;
+        for y in 0..12 {
+            for x in 0..14 {
+                let p = self.sample(f, f64::from(x - 7) * 0.045, f64::from(y - 6) * 0.045);
+                if p.iter().max().unwrap() - p.iter().min().unwrap() < 16 {
+                    grey += 1;
+                }
+            }
+        }
+        grey >= 144
+    }
+
+    fn health(self, f: &Frame) -> bool {
+        // A real meter has a horizontal strip of one fill color between dark
+        // rims. Scenery behind an undeployed card can be just as green.
+        let pixel = |col: i32, row: i32| {
+            self.sample(f, -0.36 + f64::from(col) * 0.03, f64::from(row) / 100.)
+        };
+        let dark_rim = |row| {
+            (0..24)
+                .filter(|&col| {
+                    let [b, g, r] = pixel(col, row);
+                    r.max(g).max(b) < 96 && r.max(g).max(b) - r.min(g).min(b) < 32
+                })
+                .count()
+                >= 17
+        };
+        (-79..=-44).any(|row| {
+            let mut anchor = [0u8; 3];
+            let mut length = 0;
+            for col in 0..24 {
+                let color @ [b, g, r] = pixel(col, row);
+                if g <= 115 || g.saturating_sub(r) <= 54 || g.saturating_sub(b) <= 68 {
+                    length = 0;
+                    continue;
+                }
+                if length == 0
+                    || color
+                        .iter()
+                        .zip(anchor)
+                        .any(|(&component, first)| component.abs_diff(first) > 14)
+                {
+                    anchor = color;
+                    length = 0;
+                }
+                length += 1;
+                if length >= 5 {
+                    return (1..=10).any(|dy| dark_rim(row - dy))
+                        && (1..=10).any(|dy| dark_rim(row + dy));
+                }
+            }
+            false
+        })
+    }
+
+    fn spell_header(self, f: &Frame) -> bool {
+        // Stack-labelled spells have a flat purple strip across the top. The
+        // donated spell shield is to the left of these samples.
+        [-0.43, -0.40, -0.36].iter().any(|&dy| {
+            let [b, g, r] = self.sample(f, 0., dy);
+            b > 125
+                && b.saturating_sub(g) > 72
+                && r.saturating_sub(g) > 8
+                && (0..11)
+                    .map(|x| self.sample(f, -0.17 + f64::from(x) * 0.034, dy))
+                    .filter(|p| p.iter().zip([b, g, r]).all(|(&a, c)| a.abs_diff(c) < 11))
+                    .count()
+                    >= 5
+        })
+    }
+
+    fn selected(self, f: &Frame) -> bool {
+        // Selection raises the card and draws a white frame across its top.
+        (-22..=5).any(|row| {
+            (0..24)
+                .filter(|&col| {
+                    let [b, g, r] = self.sample(
+                        f,
+                        -0.38 + f64::from(col) * 0.033,
+                        -0.5 + f64::from(row) * 0.005,
+                    );
+                    b.min(g).min(r) > 213 && b.max(g).max(r) - b.min(g).min(r) < 34
+                })
+                .count()
+                >= 18
+        })
+    }
+}
+
+fn hits(frame: &Frame, png: &'static [u8], region: Region, threshold: f64) -> Vec<vision::Hit> {
+    let mut regions = vec![region];
+    let mut found = Vec::new();
+    while let Some([x0, y0, x1, y1]) = regions.pop() {
+        if let Some(hit) = vision::find(frame, png, [x0, y0, x1, y1], threshold) {
+            let pad = hit.size[0] * 0.48;
+            regions.extend([
+                [x0, y0, hit.center[0] - pad, y1],
+                [hit.center[0] + pad, y0, x1, y1],
+            ]);
+            found.push(hit);
+        }
+    }
+    found.sort_by(|a, b| a.center[0].total_cmp(&b.center[0]));
+    found
+}
+
+// Hero skins share the blue-violet frame and level badge. Siege machines
+// have a cyan card. The filled backgrounds span both sides of the portrait.
+fn unit_slots(frame: &Frame, kind: Kind) -> Vec<Slot> {
+    let top = frame.height * 82 / 100;
+    let mask: Vec<_> = frame.bgr[(top * frame.width * 3)..]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[b, g, r]| {
+            u8::from(match kind {
+                Kind::Hero => {
+                    b > 75
+                        && b.saturating_sub(r) > 37
+                        && b.saturating_sub(g) > 43
+                        && r < 157
+                        && g < 140
+                }
+                Kind::Siege => {
+                    g > 88
+                        && b > 95
+                        && b.saturating_sub(r) > 67
+                        && g.saturating_sub(r) > 63
+                        && b.abs_diff(g) < 76
+                }
+            })
+        })
+        .collect();
+    let mut slots = Vec::new();
+    for component in crate::imaging::components(&mask, frame.width, frame.height - top) {
+        let height = component.height as f64 / frame.height as f64;
+        let ratio = component.width as f64 / component.height as f64;
+        if !(0.095..=0.17).contains(&height)
+            || !(0.52..=0.90).contains(&ratio)
+            || (component.y + top + component.height) < frame.height * 96 / 100
+        {
+            continue;
+        }
+        // The level badge and keyboard overlay sometimes split the cyan/purple
+        // border. Its left edge and lower rim remain fixed across portraits.
+        let nominal_height = if kind == Kind::Siege && height > 0.14 {
+            height * 0.83
+        } else {
+            height
+        };
+        let width = nominal_height * frame.height as f64 * 0.77 / frame.width as f64;
+        let slot = Slot {
+            center: [
+                component.x as f64 / frame.width as f64 + width / 2.,
+                (component.y + top + component.height) as f64 / frame.height as f64
+                    - nominal_height / 2.,
+            ],
+            width,
+            height: nominal_height,
+        };
+        if kind == Kind::Hero && slot.spell_header(frame) {
+            continue;
+        }
+        if slots
+            .iter()
+            .any(|other: &Slot| (other.center[0] - slot.center[0]).abs() < width * 0.5)
+        {
+            continue;
+        }
+        slots.push(slot);
+    }
+    slots.sort_by(|a, b| a.center[0].total_cmp(&b.center[0]));
+    slots
+}
+
+fn totems(frame: &Frame) -> Vec<Slot> {
+    hits(frame, TOTEM, [0., 0.80, 1., 1.], 0.86)
+        .into_iter()
+        .map(|hit| Slot {
+            center: hit.center,
+            width: hit.size[0],
+            height: hit.size[1] * 2.15,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Ready,
+    PlacementSent,
+    AbilitySent,
+    AbilityRetried,
+    Finished,
+}
+
+#[derive(Clone, Copy)]
+struct Unit {
+    slot: Slot,
+    kind: Kind,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy)]
+struct Spell {
+    slot: Slot,
+    initial: usize,
+    remaining: usize,
+    pending_target: Option<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Roster {
+    units: Option<Vec<Unit>>,
+    spells: Option<Vec<Spell>>,
+}
+
+fn battle_frame(io: &mut impl HomeIo, session: &AttackSession) -> Result<Option<Frame>> {
+    let frame = io.frame()?;
+    if battle_hud(&frame) {
+        session.verify_opponent(&frame)?;
+        return Ok(Some(frame));
+    }
+    ensure!(
+        return_button(&frame).is_some(),
+        "Battle controls disappeared during support deployment"
+    );
+    Ok(None)
+}
+
+fn observe_support(
+    io: &mut impl HomeIo,
+    session: &AttackSession,
+    timeout: Duration,
+    ready: impl Fn(&Frame) -> bool,
+) -> Result<Option<Frame>> {
+    let start = Instant::now();
+    loop {
+        let Some(frame) = battle_frame(io, session)? else {
+            return Ok(None);
+        };
+        if ready(&frame) || start.elapsed() >= timeout {
+            return Ok(Some(frame));
+        }
+    }
+}
+
+impl Unit {
+    fn placed(self, frame: &Frame) -> bool {
+        self.slot.health(frame) || self.slot.faded(frame)
+    }
+}
+
+pub(super) fn prepare(
+    io: &mut impl HomeIo,
+    session: &mut AttackSession,
+    frame: &Frame,
+) -> Result<()> {
+    if session.support.spells.is_none() {
+        let mut spells = Vec::new();
+        for slot in totems(frame) {
+            let (initial, _) = spell_count(io, frame, slot)?
+                .context("The Totem Spell stack has no readable count")?;
+            spells.push(Spell {
+                slot,
+                initial,
+                remaining: initial,
+                pending_target: None,
+            });
+        }
+        session.support.spells = Some(spells);
+    }
+    if session.support.units.is_none() {
+        let mut units = Vec::new();
+        for kind in [Kind::Hero, Kind::Siege] {
+            for slot in unit_slots(frame, kind) {
+                if session
+                    .support
+                    .spells
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .any(|spell| (spell.slot.center[0] - slot.center[0]).abs() < slot.width * 0.4)
+                {
+                    continue;
+                }
+                if troops::stack_at(io, frame, slot.center[0])?.is_none() {
+                    units.push(Unit {
+                        slot,
+                        kind,
+                        stage: Stage::Ready,
+                    });
+                }
+            }
+        }
+        session.support.units = Some(units);
+    }
+    Ok(())
+}
+
+pub(super) fn deploy_units(
+    io: &mut impl HomeIo,
+    session: &mut AttackSession,
+    points: &[Point],
+    mut frame: Frame,
+) -> Result<Option<Frame>> {
+    ensure!(
+        !points.is_empty(),
+        "No verified support deployment positions"
+    );
+    prepare(io, session, &frame)?;
+    for kind in [Kind::Hero, Kind::Siege] {
+        let units = session.support.units.as_mut().unwrap();
+        let count = units.len();
+        if !units
+            .iter()
+            .any(|u| u.kind == kind && u.stage != Stage::Finished)
+        {
+            continue;
+        }
+        io.step(match kind {
+            Kind::Hero => "Auto Attack / deploy all heroes",
+            Kind::Siege => "Auto Attack / deploy siege machine",
+        });
+        let mut placements = Vec::new();
+        for (i, u) in units.iter_mut().enumerate().filter(|(_, u)| u.kind == kind) {
+            if u.stage == Stage::Ready && !u.placed(&frame) {
+                u.stage = Stage::PlacementSent;
+                placements.extend([u.slot.center, points[spread(i, count, points.len())]]);
+            }
+        }
+        io.sequential_drops(&placements)?;
+        let units = session.support.units.as_ref().unwrap();
+        let Some(next) = observe_support(io, session, Duration::from_millis(125), |f| {
+            units
+                .iter()
+                .filter(|u| u.kind == kind)
+                .all(|u| u.stage == Stage::Finished || u.placed(f))
+        })?
+        else {
+            return Ok(None);
+        };
+        frame = next;
+        for i in 0..count {
+            let unit = session.support.units.as_ref().unwrap()[i];
+            if unit.kind != kind || unit.stage == Stage::Finished || unit.placed(&frame) {
+                continue;
+            }
+            if !unit.slot.selected(&frame) {
+                io.tap(unit.slot.center)?;
+                let Some(selected) =
+                    observe_support(io, session, Duration::from_millis(700), |f| {
+                        unit.placed(f) || unit.slot.selected(f)
+                    })?
+                else {
+                    return Ok(None);
+                };
+                frame = selected;
+                if unit.placed(&frame) {
+                    continue;
+                }
+                ensure!(
+                    unit.slot.selected(&frame),
+                    "{kind:?} card {} did not show selection or deployment",
+                    i + 1
+                );
+            }
+            session.support.units.as_mut().unwrap()[i].stage = Stage::PlacementSent;
+            io.drops(&[points[spread(i, count, points.len())]])?;
+            let Some(next) =
+                observe_support(io, session, Duration::from_millis(700), |f| unit.placed(f))?
+            else {
+                return Ok(None);
+            };
+            frame = next;
+            ensure!(
+                unit.placed(&frame),
+                "Support card did not show a confirmed deployment"
+            );
+        }
+        if kind == Kind::Hero {
+            io.step("Auto Attack / activate deployed heroes");
+            let units = session.support.units.as_mut().unwrap();
+            let mut abilities = Vec::new();
+            for u in units
+                .iter_mut()
+                .filter(|u| u.kind == Kind::Hero && u.stage != Stage::Finished)
+            {
+                if !u.slot.faded(&frame) && u.stage != Stage::AbilityRetried {
+                    ensure!(u.slot.health(&frame), "Hero has no confirmed health bar");
+                    u.stage = if u.stage == Stage::AbilitySent {
+                        Stage::AbilityRetried
+                    } else {
+                        Stage::AbilitySent
+                    };
+                    abilities.push(u.slot.center);
+                }
+            }
+            if !abilities.is_empty() {
+                if session.separate_contacts {
+                    io.sequential_drops(&abilities)?;
+                } else {
+                    io.drops(&abilities)?;
+                }
+            }
+            let units = session.support.units.as_ref().unwrap();
+            let Some(next) = observe_support(io, session, Duration::from_millis(125), |f| {
+                units
+                    .iter()
+                    .filter(|u| u.kind == Kind::Hero)
+                    .all(|u| u.stage == Stage::Finished || u.slot.faded(f))
+            })?
+            else {
+                return Ok(None);
+            };
+            frame = next;
+            for i in 0..count {
+                let unit = session.support.units.as_ref().unwrap()[i];
+                if unit.kind != Kind::Hero
+                    || unit.stage == Stage::Finished
+                    || unit.slot.faded(&frame)
+                {
+                    continue;
+                }
+                ensure!(
+                    unit.stage != Stage::AbilityRetried && unit.slot.health(&frame),
+                    "Hero ability could not be verified"
+                );
+                session.support.units.as_mut().unwrap()[i].stage = Stage::AbilityRetried;
+                io.tap(unit.slot.center)?;
+                let Some(next) = observe_support(io, session, Duration::from_millis(700), |f| {
+                    unit.slot.faded(f)
+                })?
+                else {
+                    return Ok(None);
+                };
+                frame = next;
+                ensure!(
+                    unit.slot.faded(&frame),
+                    "Hero ability did not change to its spent state"
+                );
+            }
+        }
+        for u in session
+            .support
+            .units
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .filter(|u| u.kind == kind)
+        {
+            u.stage = Stage::Finished;
+        }
+    }
+    Ok(Some(frame))
+}
+
+// Quantiles preserve coverage when the route contains many more samples than
+// placements, including a one-unit army that should deploy near the middle.
+fn spread(index: usize, count: usize, points: usize) -> usize {
+    ((2 * index + 1) * points / (2 * count)).min(points - 1)
+}
+
+fn spell_count(io: &mut impl HomeIo, frame: &Frame, slot: Slot) -> Result<Option<(usize, bool)>> {
+    if let Some(value) = troops::stack_at(io, frame, slot.center[0])? {
+        return Ok(Some(value));
+    }
+    Ok(slot.faded(frame).then_some((0, false)))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SpellWave {
+    First,
+    Second,
+    All,
+}
+
+pub(super) fn cast_totems(
+    io: &mut impl HomeIo,
+    session: &mut AttackSession,
+    points: &[Point],
+    wave: SpellWave,
+    mut frame: Frame,
+) -> Result<Option<Frame>> {
+    ensure!(
+        !points.is_empty(),
+        "No verified positions ahead of the troop line"
+    );
+    prepare(io, session, &frame)?;
+    let spells = session.support.spells.as_ref().unwrap();
+    let target = |s: Spell| {
+        if matches!(wave, SpellWave::First) {
+            s.initial / 2
+        } else {
+            0
+        }
+    };
+    let share = |s: Spell| match wave {
+        SpellWave::First => s.initial.div_ceil(2),
+        SpellWave::Second => s.initial / 2,
+        SpellWave::All => s.initial,
+    };
+    let total = spells.iter().copied().map(share).sum();
+    let mut offset = 0;
+    for i in 0..spells.len() {
+        let spell = session.support.spells.as_ref().unwrap()[i];
+        let expected = target(spell);
+        let stack_end = offset + share(spell);
+        offset = stack_end;
+        if spell.remaining <= expected {
+            continue;
+        }
+        io.step("Around the Base / select Totem Spell stack");
+        let (mut before, selected) =
+            spell_count(io, &frame, spell.slot)?.context("Cannot verify the Totem Spell count")?;
+        ensure!(
+            before <= spell.remaining
+                && before >= spell.pending_target.unwrap_or(spell.remaining)
+                && before >= expected
+                && before - expected <= share(spell),
+            "Totem Spell count changed outside its deployment batch"
+        );
+        session.support.spells.as_mut().unwrap()[i].remaining = before;
+        if before == expected {
+            continue;
+        }
+        ensure!(
+            vision::find(
+                &frame,
+                TOTEM,
+                [
+                    (spell.slot.center[0] - spell.slot.width * 0.84).max(0.),
+                    (spell.slot.center[1] - spell.slot.height * 0.55).max(0.),
+                    (spell.slot.center[0] + spell.slot.width * 0.84).min(1.),
+                    (spell.slot.center[1] + spell.slot.height * 0.55).min(1.)
+                ],
+                0.86
+            )
+            .is_some(),
+            "The saved slot no longer contains a Totem Spell"
+        );
+        // In a full wave the previously used stack is empty. The first
+        // count readback can confirm both the new selection and its casts.
+        let combined = matches!(wave, SpellWave::All) && spell.pending_target.is_none();
+        let mut needs_selection = !selected;
+        io.step("Around the Base / cast Totem Spells in front of troops");
+        let mut retried = false;
+        while before > expected {
+            if needs_selection {
+                io.tap(spell.slot.center)?;
+                if !combined || retried {
+                    let start = Instant::now();
+                    loop {
+                        let Some(f) = battle_frame(io, session)? else {
+                            return Ok(None);
+                        };
+                        if spell_count(io, &f, spell.slot)? == Some((before, true)) {
+                            break;
+                        }
+                        ensure!(
+                            start.elapsed() < Duration::from_secs(1),
+                            "The Totem Spell card did not show selection and its expected count"
+                        );
+                    }
+                }
+            }
+
+            let outstanding = before - expected;
+            let batch = outstanding;
+            let start = Instant::now();
+            let drops: Vec<_> = (0..batch)
+                .map(|j| points[spread(stack_end - outstanding + j, total, points.len())])
+                .collect();
+            session.support.spells.as_mut().unwrap()[i].pending_target = Some(before - batch);
+            if session.separate_contacts {
+                io.sequential_drops(&drops)?;
+            } else {
+                io.drops(&drops)?;
+            }
+            let queued = start.elapsed();
+            let Some((after, next)) =
+                super::burst_balance(io, session, before, expected, batch, |io, f| {
+                    if expected == 0 && spell.slot.faded(f) {
+                        return Ok(Some(0));
+                    }
+                    Ok(spell_count(io, f, spell.slot)?.and_then(|(n, selected)| {
+                        (n == expected || selected || (combined && n == before)).then_some(n)
+                    }))
+                })?
+            else {
+                return Ok(None);
+            };
+            ensure!(
+                after < before || !retried,
+                "Totem Spell stack stayed at {before} after retrying the burst"
+            );
+            retried = after == before;
+            needs_selection = retried;
+            session.separate_contacts |= after > expected;
+            io.progress(format!("Around the Base / Totem Spell stack {before} to {after} ({batch} taps queued in {:.1} ms)", queued.as_secs_f64()*1000.));
+            let state = &mut session.support.spells.as_mut().unwrap()[i];
+            state.remaining = after;
+            state.pending_target = None;
+            before = after;
+            frame = next;
+        }
+    }
+    Ok(Some(frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn frame(name: &str, w: usize, x: usize, y: usize) -> Frame {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/home/attack/support");
+        let crop = Frame::load(&root.join(format!("{name}.png"))).unwrap();
+        let mut f = Frame::solid(w, 1080, [0; 3]);
+        for (n, row) in crop.bgr.chunks_exact(crop.width * 3).enumerate() {
+            let i = ((y + n) * w + x) * 3;
+            f.bgr[i..i + row.len()].copy_from_slice(row);
+        }
+        f
+    }
+    #[test]
+    fn separates_hero_siege_and_totem_cards_from_other_spells() {
+        let f = frame("roster", 1920, 297, 895);
+        let hero = unit_slots(&f, Kind::Hero);
+        let xs = |slots: &[Slot]| {
+            slots
+                .iter()
+                .map(|s| (s.center[0] * 1920.).round() as i32)
+                .collect::<Vec<_>>()
+        };
+        let heroes = xs(&hero);
+        assert_eq!(heroes.len(), 4, "{heroes:?}");
+        for (x, expected) in heroes.iter().zip([615, 729, 843, 957]) {
+            assert!((x - expected).abs() < 6);
+        }
+        let siege = xs(&unit_slots(&f, Kind::Siege));
+        assert_eq!(siege.len(), 1, "{siege:?}");
+        assert!((siege[0] - 489).abs() < 7);
+        let spells = xs(&totems(&f));
+        assert_eq!(spells.len(), 2, "{spells:?}");
+        assert!((spells[0] - 1085).abs() < 6 && (spells[1] - 1325).abs() < 6);
+    }
+    #[test]
+    fn green_terrain_and_selected_cards_do_not_count_as_deployed_heroes() {
+        let scout = frame("grass-scout", 1920, 550, 862);
+        let battle = frame("grass-battle", 1920, 550, 862);
+        let heroes = unit_slots(&scout, Kind::Hero);
+        assert_eq!(heroes.len(), 4);
+        assert!(heroes.iter().all(|s| !s.health(&scout)));
+        let deployed: Vec<_> = heroes.iter().map(|s| s.health(&battle)).collect();
+        assert_eq!(deployed, [true, true, false, false]);
+        assert!(heroes[0].faded(&battle) && heroes[1].faded(&battle));
+        assert!(!heroes[2].faded(&battle) && !heroes[3].faded(&battle));
+    }
+
+    #[test]
+    fn live_hero_and_siege_health_selection_and_ability_states() {
+        let get = |n: &str| frame(n, 1909, 430, 875);
+        let f = get("before-probe");
+        let h = unit_slots(&f, Kind::Hero)[0];
+        let s = unit_slots(&f, Kind::Siege)[0];
+        assert!(!h.health(&f) && !h.selected(&f) && !h.faded(&f));
+        assert!(!s.health(&f) && !s.selected(&f) && !s.faded(&f));
+        let f = get("hero-selected");
+        assert!(h.selected(&f) && !h.health(&f) && !h.faded(&f));
+        let f = get("hero-deployed");
+        assert!(h.health(&f) && !h.faded(&f));
+        let f = get("hero-ability");
+        assert!(h.health(&f) && h.faded(&f));
+        let f = get("siege-selected");
+        assert!(s.selected(&f) && !s.health(&f));
+        let f = get("siege-deployed");
+        assert!(s.health(&f) && !s.faded(&f));
+    }
+}

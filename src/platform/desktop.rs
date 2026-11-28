@@ -177,6 +177,9 @@ impl VirtualDesktop {
         ensure!(hr >= 0, "GetCount failed: {hr:#x}");
         Ok(n)
     }
+    pub(super) fn live_ids(&self) -> Result<Vec<[u8; 16]>> {
+        self.desktop_list()?.iter().map(Self::id).collect()
+    }
     fn desktop_list(&self) -> Result<Vec<ComPtr>> {
         let mut arr = ptr::null_mut();
         // SAFETY: GetDesktops is vtable slot 7 and arr is an output IObjectArray pointer.

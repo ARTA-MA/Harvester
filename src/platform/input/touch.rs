@@ -1,0 +1,143 @@
+use super::{DpiContext, foreground_at, game_focused, gesture_target};
+use crate::platform::{GameWindow, window_rect};
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_NOT_READY, GetLastError, POINT, RECT},
+    UI::{
+        HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        Input::{
+            KeyboardAndMouse::{GetAsyncKeyState, VK_MENU},
+            Pointer::*,
+        },
+        WindowsAndMessaging::{PT_TOUCH, TOUCH_MASK_CONTACTAREA},
+    },
+};
+
+// Windows maintains one injection context per process. Serialize complete
+// down/up frames so separate workers cannot reuse a live contact ID.
+static INITIALIZED: Mutex<bool> = Mutex::new(false);
+
+pub fn touch_frame(
+    game: GameWindow,
+    size: [usize; 2],
+    points: &[[i32; 2]],
+    active: impl Fn() -> bool,
+) -> Result<bool> {
+    ensure!(
+        !points.is_empty() && points.len() <= 256,
+        "Invalid touch frame size"
+    );
+    if !game_focused(game) {
+        return Ok(false);
+    }
+    let _dpi = DpiContext::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+    let [left, top, right, bottom] = window_rect(game.hwnd())?;
+    ensure!(
+        size == [(right - left) as usize, (bottom - top) as usize],
+        "Game resized before touch placement"
+    );
+    let mut contacts = Vec::with_capacity(points.len());
+    for (i, &point) in points.iter().enumerate() {
+        gesture_target(game, size, point)?;
+        let (x, y) = (left + point[0], top + point[1]);
+        contacts.push(POINTER_TOUCH_INFO {
+            pointerInfo: POINTER_INFO {
+                pointerType: PT_TOUCH,
+                pointerId: (i + 1) as u32,
+                pointerFlags: POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                ptPixelLocation: POINT { x, y },
+                ..Default::default()
+            },
+            touchMask: TOUCH_MASK_CONTACTAREA,
+            rcContact: RECT {
+                left: x - 2,
+                top: y - 2,
+                right: x + 2,
+                bottom: y + 2,
+            },
+            ..Default::default()
+        });
+    }
+    let mut initialized = INITIALIZED
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Touch context unavailable"))?;
+    if !*initialized {
+        *initialized = unsafe { InitializeTouchInjection(256, TOUCH_FEEDBACK_NONE) } != 0;
+        if !*initialized {
+            return Ok(false);
+        }
+    }
+    let owned = || {
+        active()
+            && unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } >= 0
+            && window_rect(game.hwnd()).is_ok_and(|r| r == [left, top, right, bottom])
+            && points
+                .iter()
+                .all(|p| foreground_at(game.hwnd(), [left + p[0], top + p[1]]))
+    };
+    let inject = |contacts: &[POINTER_TOUCH_INFO], down: bool| -> Result<bool> {
+        let start = Instant::now();
+        loop {
+            if down && !owned() {
+                return Ok(false);
+            }
+            if unsafe { InjectTouchInput(contacts.len() as u32, contacts.as_ptr()) } != 0 {
+                return Ok(true);
+            }
+            let error = unsafe { GetLastError() };
+            if error != ERROR_NOT_READY || start.elapsed() >= Duration::from_millis(40) {
+                if down {
+                    return Ok(false);
+                }
+                return Err(std::io::Error::from_raw_os_error(error as i32))
+                    .context("Releasing touch contacts");
+            }
+            thread::yield_now();
+        }
+    };
+    if !inject(&contacts, true)? {
+        return Ok(false);
+    }
+    // High-refresh displays can present several times between guest polls.
+    // Keep all fingers stationary for a guest frame, including a contact
+    // update, then release the same IDs. A focus change cancels the gesture.
+    let mut canceled = false;
+    let mut update = Ok(true);
+    if contacts.len() > 1 {
+        let down_at = Instant::now();
+        for contact in &mut contacts {
+            contact.pointerInfo.pointerFlags =
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        }
+        while down_at.elapsed() < Duration::from_millis(20) {
+            if !owned() {
+                canceled = true;
+                break;
+            }
+            if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
+                thread::yield_now();
+            }
+        }
+        if !canceled && owned() {
+            update = inject(&contacts, false);
+        }
+    }
+    let release = POINTER_FLAG_UP
+        | if canceled || update.is_err() || !owned() {
+            POINTER_FLAG_CANCELED
+        } else {
+            0
+        };
+    for c in &mut contacts {
+        c.pointerInfo.pointerFlags = release;
+    }
+    // Always release after a successful down, including on a failed update.
+    inject(&contacts, false)?;
+    update?;
+    Ok(true)
+}

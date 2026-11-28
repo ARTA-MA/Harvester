@@ -51,6 +51,7 @@ try {
         throw 'Game selection, OCR backend or loot detection timeout did not persist'
     }
     if ($after.max_skips -ne 321 -or $after.min_gold -ne 2000000 -or $after.min_elixir -ne 2000000) { throw 'Numeric settings did not persist correctly' }
+    if ($after.auto_attack -ne $false -or $after.auto_wall_upgrades -ne $true -or $after.wall_storage_percent -ne 85 -or $after.attack_type -cne 'around_the_base') { throw 'Home automation choices did not persist correctly' }
     $entry = 'executable with no arguments'
     $result = [ordered]@{
         passed=$true; executable=$exe; executable_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -60,6 +61,7 @@ try {
         first_run_game_chosen=$true; guided_to_attack=$true; panel_timeout_seconds=$after.panel_timeout; ocr_backend=$after.ocr_backend
         visibility_toggled=$true; enter_saved_max_skips=$true; escape_preserved_values=$true; ctrl_1_home=$true
         threshold_bar_maximum=2000000; exact_entry_above_bar_verified=$true
+        independent_home_automation_options=$true; attack_type=$after.attack_type; wall_storage_percent=$after.wall_storage_percent; walls_start_without_calibration=$true
         clean_close=$true; isolated_config=$config; private_desktop=$true
     }
     $result | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding UTF8

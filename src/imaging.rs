@@ -162,52 +162,47 @@ pub fn components(mask: &[u8], w: usize, h: usize) -> Vec<Component> {
     out
 }
 
-fn icon_bbox(
-    frame: &Frame,
-    lo: u8,
-    hi: u8,
-    smin: u8,
-    near: Option<&Component>,
-) -> Option<Component> {
+pub fn loot_boxes(frame: &Frame) -> Option<[Box4; 2]> {
     let (w, h) = (frame.width / 10, (frame.height as f64 * 0.35) as usize);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let mut mask = vec![0; w * h];
+    let mut gold = vec![0; w * h];
+    let mut elixir = vec![0; w * h];
     for y in 0..h {
         for x in 0..w {
             let i = (y * frame.width + x) * 3;
-            let [hh, s, v] = hsv([frame.bgr[i], frame.bgr[i + 1], frame.bgr[i + 2]]);
-            if hh >= lo && hh <= hi && s > smin && v > 120 {
-                mask[y * w + x] = 255;
+            let [hue, saturation, value] = hsv([frame.bgr[i], frame.bgr[i + 1], frame.bgr[i + 2]]);
+            if value > 120 {
+                gold[y * w + x] = u8::from((15..=35).contains(&hue) && saturation > 120);
+                elixir[y * w + x] = u8::from((140..=170).contains(&hue) && saturation > 80);
             }
         }
     }
-    components(&mask, w, h)
-        .into_iter()
-        .filter(|c| {
+    let candidates = |mask: &[u8]| {
+        let mut icons = components(mask, w, h);
+        icons.retain(|c| {
             let ratio = c.width as f64 / c.height as f64;
-            let height = c.height as f64;
-            (0.7..=1.4).contains(&ratio)
-                && height >= 0.015 * frame.height as f64
-                && height <= 0.06 * frame.height as f64
-                && near.is_none_or(|n| {
-                    (c.x as f64 - n.x as f64).abs() <= 0.6 * n.height as f64
-                        && c.y as f64 >= n.y as f64 - 2.5 * n.height as f64
-                        && c.y as f64 <= n.y as f64 - 0.4 * n.height as f64
-                })
-        })
-        .max_by(|a, b| {
-            a.area
-                .cmp(&b.area)
-                .then_with(|| b.y.cmp(&a.y))
-                .then_with(|| b.x.cmp(&a.x))
-        })
-}
-pub fn loot_boxes(frame: &Frame) -> Option<[Box4; 2]> {
-    let drop = icon_bbox(frame, 140, 170, 80, None)?;
-    let coin = icon_bbox(frame, 15, 35, 120, Some(&drop))?;
-    Some([coin, drop].map(|c| {
+            let height = c.height as f64 / frame.height as f64;
+            (0.7..=1.4).contains(&ratio) && (0.015..=0.06).contains(&height)
+        });
+        icons.sort_unstable_by_key(|c| (std::cmp::Reverse(c.area), c.y, c.x));
+        icons
+    };
+    let drops = candidates(&elixir);
+    if drops.is_empty() {
+        return None;
+    }
+    let coins = candidates(&gold);
+    // A piece of scenery can be larger than the elixir icon. Rank only drops
+    // with a coin aligned in the resource row above them.
+    let pair = drops.iter().find_map(|drop| {
+        let height = drop.height as f64;
+        let coin = coins.iter().find(|coin| {
+            let spacing = drop.y as f64 - coin.y as f64;
+            coin.x.abs_diff(drop.x) as f64 <= 0.6 * height
+                && (0.4 * height..=2.5 * height).contains(&spacing)
+        })?;
+        Some([coin, drop])
+    })?;
+    Some(pair.map(|c| {
         let x = (c.x + c.width + 2) as i32;
         [
             x,
@@ -710,6 +705,27 @@ mod tests {
     #[test]
     fn empty_panel() {
         assert!(loot_boxes(&Frame::solid(1920, 1080, [0; 3])).is_none());
+    }
+    #[test]
+    fn pairs_the_loot_icons_over_larger_purple_stadium_scenery() {
+        let crop = Frame::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/home/attack/stadium-loot.png"),
+        )
+        .unwrap();
+        let mut frame = Frame::solid(1920, 1080, [0; 3]);
+        for (y, row) in crop.bgr.chunks_exact(crop.width * 3).enumerate() {
+            let i = ((105 + y) * frame.width + 32) * 3;
+            frame.bgr[i..i + row.len()].copy_from_slice(row);
+        }
+        assert_eq!(
+            loot_boxes(&frame),
+            Some([[78, 109, 245, 155], [76, 158, 247, 205]])
+        );
+        for y in 110..153 {
+            frame.bgr[(y * frame.width + 36) * 3..(y * frame.width + 80) * 3].fill(0);
+        }
+        assert!(loot_boxes(&frame).is_none());
     }
     #[test]
     fn tensor_padding() {

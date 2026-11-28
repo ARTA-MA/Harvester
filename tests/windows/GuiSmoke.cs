@@ -145,6 +145,46 @@ public static class HarvesterGuiSmoke
         return long.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
     }
 
+    private static bool Enabled(string property)
+    {
+        string config = File.ReadAllText(Environment.GetEnvironmentVariable("COC_CONFIG_PATH"));
+        var value = Regex.Match(config, "\"" + property + "\"\\s*:\\s*(true|false)");
+        Require(value.Success, "Missing dashboard option " + property);
+        return value.Groups[1].Value == "true";
+    }
+
+    private static void CheckHomeAutomation(IntPtr window, string output)
+    {
+        Require(!Enabled("auto_attack") && !Enabled("auto_wall_upgrades") && Threshold("wall_storage_percent") == 90,
+                "New automation features must be opted into separately");
+        Click(window, 108, 345);
+        Require(Enabled("auto_attack") && !Enabled("auto_wall_upgrades"), "Auto Attack altered wall settings");
+        Click(window, 108, 393);
+        Send(window, 0x100, new IntPtr(0x28), new IntPtr(1));
+        Send(window, 0x100, new IntPtr(0x0D), new IntPtr(1));
+        string config = File.ReadAllText(Environment.GetEnvironmentVariable("COC_CONFIG_PATH"));
+        Require(Regex.IsMatch(config, "\"attack_type\"\\s*:\\s*\"around_the_base\""),
+                "Attack type picker did not save Around the Base");
+        Click(window, 305, 345);
+        Require(Enabled("auto_attack") && Enabled("auto_wall_upgrades"), "Could not combine the two options");
+        Click(window, 108, 345);
+        Require(!Enabled("auto_attack") && Enabled("auto_wall_upgrades"), "Auto Walls depended on Auto Attack");
+        EditField(window, 376, 393, "85", 0x0D);
+        EditField(window, 376, 393, "9", 0x1B);
+        Require(Threshold("wall_storage_percent") == 85, "Storage threshold edit did not persist");
+        using (Capture(window, Path.Combine(output, "walls-only.png"))) { }
+        Click(window, 90, 417);
+        using (var active = Capture(window, Path.Combine(output, "walls-started.png")))
+        {
+            double scale = active.Width / 436.0;
+            Color primary = active.GetPixel((int)(45 * scale), (int)(418 * scale));
+            Color stop = active.GetPixel((int)(314 * scale), (int)(418 * scale));
+            Require(primary.G > primary.R + 50 && stop.G < stop.R + 50,
+                    "Walls-only Start did not expose the session's Pause and Stop controls without a Next calibration");
+        }
+        Click(window, 343, 416);
+    }
+
     private static void CheckThresholdBar(IntPtr window, string property, int labelY, int barY)
     {
         // Exact entry supports values above the slider's range.
@@ -369,6 +409,7 @@ public static class HarvesterGuiSmoke
                     Require(Threshold("min_gold") == previousGold, "Escape committed a threshold edit");
                     CheckThresholdBar(window, "min_gold", 250, 269);
                     CheckThresholdBar(window, "min_elixir", 293, 313);
+                    CheckHomeAutomation(window, output);
                     Send(window, 0x10, IntPtr.Zero, IntPtr.Zero);
                     uint exit;
                     uint wait = WaitForSingleObject(child, 10000);

@@ -1,7 +1,7 @@
 use super::motion::Motion;
 use anyhow::{Result, ensure};
 use harvester::{
-    config::{Calibration, Config},
+    config::{AttackType, Calibration, Config},
     logic::format_number,
     ocr::OcrEngine,
     platform::{self, GameWindow},
@@ -41,6 +41,7 @@ impl Tab {
 pub enum Choice {
     Mode,
     Rule,
+    AttackType,
     Backend,
     Window,
 }
@@ -49,6 +50,7 @@ pub enum Field {
     Gold,
     Elixir,
     Skips,
+    WallStorage,
     Timeout,
     PanelTimeout,
 }
@@ -58,6 +60,7 @@ impl Field {
             Self::Gold => "Minimum gold",
             Self::Elixir => "Minimum elixir",
             Self::Skips => "Maximum skips",
+            Self::WallStorage => "Wall trigger (% full)",
             Self::Timeout => "Read stability timeout (seconds)",
             Self::PanelTimeout => "Loot detection timeout (seconds)",
         }
@@ -71,6 +74,8 @@ pub enum Action {
     Slider(Field),
     Edit(Field),
     Progress,
+    AutoAttack,
+    AutoWalls,
     Calibrate,
     Test,
     Start,
@@ -180,7 +185,7 @@ impl Dashboard {
     }
     pub fn restore_game(&mut self, windows: &[(GameWindow, String)]) {
         // An uncalibrated older config may still contain the old example game title.
-        if self.cfg.regions.next.is_some() && !self.cfg.window_title.trim().is_empty() {
+        if !self.cfg.needs_calibration() && !self.cfg.window_title.trim().is_empty() {
             let mut matches = windows
                 .iter()
                 .filter(|(_, title)| title == &self.cfg.window_title);
@@ -278,6 +283,7 @@ impl Dashboard {
             Field::Gold => self.cfg.min_gold.to_string(),
             Field::Elixir => self.cfg.min_elixir.to_string(),
             Field::Skips => self.cfg.max_skips.to_string(),
+            Field::WallStorage => self.cfg.wall_storage_percent.to_string(),
             Field::Timeout => self.cfg.stable_timeout.to_string(),
             Field::PanelTimeout => self.cfg.panel_timeout.to_string(),
         }
@@ -285,6 +291,15 @@ impl Dashboard {
     pub fn apply_text(&mut self, f: Field, value: &str) -> Result<()> {
         let s = value.trim();
         match f {
+            Field::WallStorage => {
+                let threshold = s
+                    .replace([',', ' '], "")
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| (1..=100).contains(n));
+                self.cfg.wall_storage_percent = threshold
+                    .ok_or_else(|| anyhow::anyhow!("Enter a storage percentage from 1 to 100"))?;
+            }
             Field::Timeout | Field::PanelTimeout => {
                 let v = s.parse::<f64>()?;
                 ensure!(
@@ -340,10 +355,14 @@ impl Dashboard {
             self.cfg.regions.next_client = None;
             self.cfg.regions.next_present = true;
         }
-        if self.cfg.regions.next.is_none() {
+        if self.cfg.needs_calibration() {
             self.switch_tab(Tab::Attack);
             self.focused = Some(Action::Calibrate);
             self.feedback("Calibrate Next", "Game window selected.");
+        } else if !self.cfg.needs_next() {
+            self.switch_tab(Tab::Home);
+            self.focused = Some(Action::Start);
+            self.feedback("Ready", "Game window selected for wall upgrades.");
         } else {
             self.feedback("Ready", "Game window selected. Saved calibration is ready.");
         }
@@ -373,6 +392,13 @@ impl Dashboard {
             Choice::Rule => (
                 vec!["Either resource".into(), "Both resources".into()],
                 usize::from(self.cfg.require != "either"),
+            ),
+            Choice::AttackType => (
+                AttackType::ALL
+                    .iter()
+                    .map(|kind| kind.label().into())
+                    .collect(),
+                self.cfg.attack_type as usize,
             ),
             Choice::Backend => (
                 vec!["Automatic".into(), "CPU".into(), "DirectML GPU".into()],
@@ -431,6 +457,7 @@ impl Dashboard {
         match p.choice {
             Choice::Mode => self.cfg.stay_visible = index == 0,
             Choice::Rule => self.cfg.require = (if index == 0 { "either" } else { "both" }).into(),
+            Choice::AttackType => self.cfg.attack_type = AttackType::ALL[index],
             Choice::Backend => self.cfg.ocr_backend = ["auto", "cpu", "gpu"][index].into(),
             Choice::Window => self.select_game(index),
         }
@@ -460,7 +487,7 @@ impl Dashboard {
             return;
         }
         let Some(game) = self.live_game() else { return };
-        if self.cfg.regions.next.is_none() {
+        if self.cfg.needs_calibration() {
             self.switch_tab(Tab::Attack);
             self.focused = Some(Action::Calibrate);
             self.feedback(
@@ -564,11 +591,16 @@ impl Dashboard {
     fn receive(&mut self, e: Event) {
         match e {
             Event::Runtime(RuntimeEvent::Running) => {
-                self.status = "Searching".into();
-                self.note.clear();
-                self.record("Searching for a base");
+                if self.cfg.auto_attack || self.cfg.auto_wall_upgrades {
+                    self.feedback("Running", "Home Village session started");
+                } else {
+                    self.status = "Searching".into();
+                    self.note.clear();
+                    self.record("Searching for a base");
+                }
             }
             Event::Runtime(RuntimeEvent::Paused(reason)) => self.feedback("Paused", reason),
+            Event::Runtime(RuntimeEvent::Step(step)) => self.feedback("Running", step),
             Event::Runtime(RuntimeEvent::Reading { gold, elixir }) => {
                 self.gold = Some(gold);
                 self.elixir = Some(elixir);

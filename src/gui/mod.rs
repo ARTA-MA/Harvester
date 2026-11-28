@@ -205,8 +205,29 @@ impl Window {
             }
             Action::Option(i) => self.model.select(i),
             Action::Edit(f) => self.begin_edit(hwnd, f),
+            Action::Progress | Action::AutoAttack | Action::AutoWalls if self.model.busy() => {}
             Action::Progress => {
                 self.model.cfg.stop_on_progress_base = !self.model.cfg.stop_on_progress_base;
+                self.model.save();
+            }
+            Action::AutoAttack | Action::AutoWalls => {
+                let option = if a == Action::AutoAttack {
+                    &mut self.model.cfg.auto_attack
+                } else {
+                    &mut self.model.cfg.auto_wall_upgrades
+                };
+                *option = !*option;
+                if self.model.game.is_some()
+                    && matches!(self.model.status.as_str(), "Ready" | "Calibrate Next")
+                {
+                    self.model.status = if self.model.cfg.needs_calibration() {
+                        "Calibrate Next"
+                    } else {
+                        "Ready"
+                    }
+                    .into();
+                    self.model.note.clear();
+                }
                 self.model.save();
             }
             Action::Slider(f) => self.begin_edit(hwnd, f),

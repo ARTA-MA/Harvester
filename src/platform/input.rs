@@ -20,6 +20,11 @@ use windows_sys::Win32::{
     },
 };
 
+mod gesture;
+mod touch;
+pub use gesture::{WindowGesture, dispatch_gesture, game_focused, gesture_target};
+pub use touch::touch_frame;
+
 pub fn enable_per_monitor_dpi() {
     // A launcher manifest may already have set process awareness. Input operations
     // additionally establish their own per-monitor thread context.
@@ -92,6 +97,16 @@ fn cursor() -> Option<[i32; 2]> {
 
 fn belongs_to(root: HWND, window: HWND) -> bool {
     !window.is_null() && (window == root || unsafe { IsChild(root, window) } != 0)
+}
+
+fn post_mouse(target: HWND, message: u32, buttons: usize, position: isize) -> Result<()> {
+    // Mouse messages here carry scalar values only. The caller verifies ownership.
+    ensure!(
+        unsafe { PostMessageW(target, message, buttons, position) } != 0,
+        "Game window rejected mouse message {message:#x}: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
 }
 
 fn foreground_at(root: HWND, [x, y]: [i32; 2]) -> bool {
@@ -182,13 +197,7 @@ pub fn dispatch_next(
     }
     let lp = ((y as u32) << 16 | x as u32) as isize;
     for (msg, buttons) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] {
-        // SAFETY: Both message parameters are scalars and the target is an owned
-        // input surface of the selected game. No client memory is shared.
-        ensure!(
-            unsafe { PostMessageW(target, msg, buttons, lp) } != 0,
-            "Game window rejected mouse input: {}",
-            std::io::Error::last_os_error()
-        );
+        post_mouse(target, msg, buttons, lp)?;
     }
     Ok(true)
 }
