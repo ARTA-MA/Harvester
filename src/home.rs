@@ -10,6 +10,9 @@ pub(crate) mod walls;
 pub(crate) trait HomeIo {
     fn frame(&mut self) -> Result<Frame>;
     fn tap(&mut self, point: [f64; 2]) -> Result<()>;
+    fn deployment_batch(&self, requested: usize) -> usize {
+        requested
+    }
     fn drops(&mut self, points: &[[f64; 2]]) -> Result<()> {
         self.sequential_drops(points)
     }

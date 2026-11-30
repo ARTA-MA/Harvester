@@ -30,8 +30,9 @@ mod cancel;
 mod input;
 pub use cancel::ConsoleCancel;
 pub use input::{
-    WindowGesture, calibrate_next, calibrate_window, dispatch_gesture, dispatch_next,
-    enable_per_monitor_dpi, game_focused, gesture_target, next_anchor, touch_frame,
+    WindowGesture, calibrate_next, calibrate_window, calibrated_frame_point, dispatch_gesture,
+    dispatch_next, enable_per_monitor_dpi, frame_anchor, game_focused, gesture_target, next_anchor,
+    touch_drag, touch_frame, wait_for_game_click,
 };
 pub mod desktop;
 pub mod fixture;

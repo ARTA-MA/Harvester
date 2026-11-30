@@ -228,6 +228,7 @@ fn totems(frame: &Frame) -> Vec<Slot> {
 enum Stage {
     Ready,
     PlacementSent,
+    Deployed,
     AbilitySent,
     AbilityRetried,
     Finished,
@@ -285,6 +286,9 @@ fn observe_support(
 }
 
 impl Unit {
+    fn needs_placement(self) -> bool {
+        matches!(self.stage, Stage::Ready | Stage::PlacementSent)
+    }
     fn placed(self, frame: &Frame) -> bool {
         self.slot.health(frame) || self.slot.faded(frame)
     }
@@ -374,7 +378,7 @@ pub(super) fn deploy_units(
             units
                 .iter()
                 .filter(|u| u.kind == kind)
-                .all(|u| u.stage == Stage::Finished || u.placed(f))
+                .all(|u| !u.needs_placement() || u.placed(f))
         })?
         else {
             return Ok(None);
@@ -382,7 +386,7 @@ pub(super) fn deploy_units(
         frame = next;
         for i in 0..count {
             let unit = session.support.units.as_ref().unwrap()[i];
-            if unit.kind != kind || unit.stage == Stage::Finished || unit.placed(&frame) {
+            if unit.kind != kind || !unit.needs_placement() || unit.placed(&frame) {
                 continue;
             }
             if !unit.slot.selected(&frame) {
@@ -418,67 +422,15 @@ pub(super) fn deploy_units(
             );
         }
         if kind == Kind::Hero {
-            io.step("Auto Attack / activate deployed heroes");
-            let units = session.support.units.as_mut().unwrap();
-            let mut abilities = Vec::new();
-            for u in units
-                .iter_mut()
-                .filter(|u| u.kind == Kind::Hero && u.stage != Stage::Finished)
-            {
-                if !u.slot.faded(&frame) && u.stage != Stage::AbilityRetried {
-                    ensure!(u.slot.health(&frame), "Hero has no confirmed health bar");
-                    u.stage = if u.stage == Stage::AbilitySent {
-                        Stage::AbilityRetried
-                    } else {
-                        Stage::AbilitySent
-                    };
-                    abilities.push(u.slot.center);
+            for u in session.support.units.as_mut().unwrap().iter_mut() {
+                if u.kind == Kind::Hero && u.needs_placement() {
+                    u.stage = Stage::Deployed;
                 }
             }
-            if !abilities.is_empty() {
-                if session.separate_contacts {
-                    io.sequential_drops(&abilities)?;
-                } else {
-                    io.drops(&abilities)?;
-                }
-            }
-            let units = session.support.units.as_ref().unwrap();
-            let Some(next) = observe_support(io, session, Duration::from_millis(125), |f| {
-                units
-                    .iter()
-                    .filter(|u| u.kind == Kind::Hero)
-                    .all(|u| u.stage == Stage::Finished || u.slot.faded(f))
-            })?
-            else {
+            let Some(next) = activate_heroes(io, session, frame)? else {
                 return Ok(None);
             };
             frame = next;
-            for i in 0..count {
-                let unit = session.support.units.as_ref().unwrap()[i];
-                if unit.kind != Kind::Hero
-                    || unit.stage == Stage::Finished
-                    || unit.slot.faded(&frame)
-                {
-                    continue;
-                }
-                ensure!(
-                    unit.stage != Stage::AbilityRetried && unit.slot.health(&frame),
-                    "Hero ability could not be verified"
-                );
-                session.support.units.as_mut().unwrap()[i].stage = Stage::AbilityRetried;
-                io.tap(unit.slot.center)?;
-                let Some(next) = observe_support(io, session, Duration::from_millis(700), |f| {
-                    unit.slot.faded(f)
-                })?
-                else {
-                    return Ok(None);
-                };
-                frame = next;
-                ensure!(
-                    unit.slot.faded(&frame),
-                    "Hero ability did not change to its spent state"
-                );
-            }
         }
         for u in session
             .support
@@ -492,6 +444,124 @@ pub(super) fn deploy_units(
         }
     }
     Ok(Some(frame))
+}
+
+#[derive(Clone, Copy)]
+struct AbilityWatch {
+    faded: u8,
+    ready: u8,
+    saw_fade: bool,
+    since: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AbilityAction {
+    Watch,
+    Tap(Stage),
+    Spent,
+    Unverified,
+}
+
+impl AbilityWatch {
+    fn new() -> Self {
+        Self {
+            faded: 0,
+            ready: 0,
+            saw_fade: false,
+            since: Instant::now(),
+        }
+    }
+
+    fn observe(&mut self, stage: Stage, faded: bool, healthy: bool, now: Instant) -> AbilityAction {
+        self.saw_fade |= faded;
+        self.faded = if faded {
+            self.faded.saturating_add(1)
+        } else {
+            0
+        };
+        self.ready = if !faded && healthy {
+            self.ready.saturating_add(1)
+        } else {
+            0
+        };
+        let elapsed = now.saturating_duration_since(self.since);
+        if self.faded >= 2 {
+            return AbilityAction::Spent;
+        }
+        if self.ready >= 2 {
+            if stage == Stage::Deployed {
+                return AbilityAction::Tap(Stage::AbilitySent);
+            }
+            if stage == Stage::AbilitySent
+                && elapsed >= Duration::from_millis(1400)
+                && !self.saw_fade
+            {
+                return AbilityAction::Tap(Stage::AbilityRetried);
+            }
+        }
+        if elapsed >= Duration::from_millis(3500) {
+            AbilityAction::Unverified
+        } else {
+            AbilityAction::Watch
+        }
+    }
+}
+
+// Each hero has its own retry budget and animation deadline. Only an invalid
+// battle or an interrupted session should propagate out of ability handling.
+fn activate_heroes(
+    io: &mut impl HomeIo,
+    session: &mut AttackSession,
+    mut frame: Frame,
+) -> Result<Option<Frame>> {
+    io.step("Auto Attack / activate deployed heroes");
+    let mut watches = vec![AbilityWatch::new(); session.support.units.as_ref().unwrap().len()];
+    loop {
+        let mut waiting = false;
+        for (i, watch) in watches.iter_mut().enumerate() {
+            let unit = session.support.units.as_ref().unwrap()[i];
+            if unit.kind != Kind::Hero || unit.stage == Stage::Finished {
+                continue;
+            }
+            let action = watch.observe(
+                unit.stage,
+                unit.slot.faded(&frame),
+                unit.slot.health(&frame),
+                Instant::now(),
+            );
+            match action {
+                AbilityAction::Spent | AbilityAction::Unverified => {
+                    session.support.units.as_mut().unwrap()[i].stage = Stage::Finished;
+                    if action == AbilityAction::Unverified {
+                        io.progress(format!(
+                            "Auto Attack / hero card {} ability unverified; continuing battle",
+                            i + 1
+                        ));
+                    }
+                }
+                AbilityAction::Tap(stage) => {
+                    session.support.units.as_mut().unwrap()[i].stage = stage;
+                    io.tap(unit.slot.center)?;
+                    watch.ready = 0;
+                    watch.since = Instant::now();
+                    let Some(observed) = battle_frame(io, session)? else {
+                        return Ok(None);
+                    };
+                    frame = observed;
+                    waiting = true;
+                }
+                AbilityAction::Watch => waiting = true,
+            }
+        }
+        if !waiting {
+            return Ok(Some(frame));
+        }
+        io.wait(Duration::from_millis(60))?;
+        let Some(observed) = battle_frame(io, session)? else {
+            return Ok(None);
+        };
+        frame = observed;
+    }
 }
 
 // Quantiles preserve coverage when the route contains many more samples than
@@ -605,7 +675,7 @@ pub(super) fn cast_totems(
             }
 
             let outstanding = before - expected;
-            let batch = outstanding;
+            let batch = io.deployment_batch(outstanding);
             let start = Instant::now();
             let drops: Vec<_> = (0..batch)
                 .map(|j| points[spread(stack_end - outstanding + j, total, points.len())])
@@ -635,7 +705,7 @@ pub(super) fn cast_totems(
             );
             retried = after == before;
             needs_selection = retried;
-            session.separate_contacts |= after > expected;
+            session.separate_contacts |= after > before - batch;
             io.progress(format!("Around the Base / Totem Spell stack {before} to {after} ({batch} taps queued in {:.1} ms)", queued.as_secs_f64()*1000.));
             let state = &mut session.support.spells.as_mut().unwrap()[i];
             state.remaining = after;
@@ -662,6 +732,58 @@ mod tests {
         }
         f
     }
+    #[test]
+    fn ability_retries_only_a_still_ready_hero_and_times_out_individually() {
+        let mut watch = AbilityWatch::new();
+        let now = watch.since;
+        assert_eq!(
+            watch.observe(Stage::Deployed, false, true, now),
+            AbilityAction::Watch
+        );
+        assert_eq!(
+            watch.observe(Stage::Deployed, false, true, now),
+            AbilityAction::Tap(Stage::AbilitySent)
+        );
+        let later = now + Duration::from_millis(1500);
+        assert_eq!(
+            watch.observe(Stage::AbilitySent, false, true, later),
+            AbilityAction::Tap(Stage::AbilityRetried)
+        );
+        assert_eq!(
+            watch.observe(
+                Stage::AbilityRetried,
+                false,
+                true,
+                later + Duration::from_secs(4)
+            ),
+            AbilityAction::Unverified
+        );
+        let mut animated = AbilityWatch::new();
+        animated.observe(Stage::AbilitySent, true, true, now);
+        animated.observe(Stage::AbilitySent, false, true, later);
+        assert_eq!(
+            animated.observe(Stage::AbilitySent, false, true, later),
+            AbilityAction::Watch
+        );
+        animated.observe(Stage::AbilitySent, true, false, later);
+        assert_eq!(
+            animated.observe(Stage::AbilitySent, true, false, later),
+            AbilityAction::Spent
+        );
+    }
+
+    #[test]
+    fn recorded_hero_portraits_fade_at_different_times() {
+        let get = |name: &str| frame(name, 1920, 555, 862);
+        let heroes = unit_slots(&get("ability-roster"), Kind::Hero);
+        assert_eq!(heroes.len(), 4);
+        let changing = get("ability-changing");
+        let faded = heroes.iter().filter(|h| h.faded(&changing)).count();
+        assert!(faded > 0 && faded < heroes.len());
+        let finished = get("ability-finished");
+        assert!(heroes.iter().all(|h| h.faded(&finished)));
+    }
+
     #[test]
     fn separates_hero_siege_and_totem_cards_from_other_spells() {
         let f = frame("roster", 1920, 297, 895);

@@ -175,7 +175,7 @@ impl Budget {
             };
         };
         self.unstable = 0;
-        if progress {
+        if cfg.auto_attack && cfg.stop_on_progress_base && progress {
             self.skips = 0;
             return Decision::Progress;
         }
@@ -285,6 +285,28 @@ mod tests {
         }
         assert_eq!(b.decide(&c, None, false), Decision::PauseUnstable);
     }
+    #[test]
+    fn progress_override_requires_both_options() {
+        for auto_attack in [false, true] {
+            for enabled in [false, true] {
+                let cfg = Config {
+                    auto_attack,
+                    stop_on_progress_base: enabled,
+                    ..Config::default()
+                };
+                let decision = Budget::default().decide(&cfg, Some([0, 0]), true);
+                assert_eq!(
+                    decision,
+                    if auto_attack && enabled {
+                        Decision::Progress
+                    } else {
+                        Decision::Skip
+                    }
+                );
+            }
+        }
+    }
+
     #[test]
     fn signed_click_coordinates() {
         assert_eq!(client_lparam([90, 180], [100, 200]) as u32, 0xffecfff6);

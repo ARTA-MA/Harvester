@@ -10,6 +10,7 @@
   "require": "either",
   "auto_attack": false,
   "attack_type": "single_edge",
+  "attack_click_delay_ms": 0,
   "auto_wall_upgrades": false,
   "wall_storage_percent": 90,
   "stop_on_progress_base": true,

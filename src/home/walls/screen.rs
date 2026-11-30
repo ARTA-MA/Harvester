@@ -3,7 +3,7 @@ use crate::{
     home::vision::{self, Hit},
     imaging::Frame,
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 
 pub(super) type Rect = [f64; 4];
 type Point = [f64; 2];
@@ -37,6 +37,14 @@ pub(super) fn dialog(f: &Frame) -> bool {
 pub(super) fn goblin(f: &Frame) -> bool {
     find(f, asset!("goblin"), [0.45, 0.12, 0.87, 0.47]).is_some()
 }
+pub(super) fn refusal_close(f: &Frame) -> Option<Point> {
+    // Exclude the Buildings & Heroes close button behind the modal.
+    let region = [0.50, 0.10, 0.94, 0.55];
+    find(f, asset!("offer-close"), region)
+        .or_else(|| find(f, asset!("list-close"), region))
+        .map(|h| h.center)
+}
+
 pub(super) fn need(f: &Frame) -> bool {
     find(f, asset!("need"), [0.14, 0.09, 0.9, 0.73]).is_some()
 }
@@ -106,7 +114,13 @@ pub(super) fn balances(io: &mut impl HomeIo, f: &Frame) -> Result<[i64; 2]> {
                 x - w * 0.62,
                 y + height * 0.27,
             ],
-        )?;
+        )
+        .with_context(|| {
+            format!(
+                "Cannot read the {} storage balance",
+                Resource::ALL[i].name()
+            )
+        })?;
     }
     Ok(result)
 }
@@ -122,52 +136,71 @@ pub(super) fn home(f: &Frame) -> bool {
 // Home Village storage fills from the icon on the right toward the left.
 // Sample the solid strips above and below the number, using each icon as the
 // anchor so window chrome and HUD scale move both ends together.
-pub(super) fn storage_fill(f: &Frame) -> Result<[u8; 2]> {
-    let mut fill = [0; 2];
-    for (index, png) in [
-        asset!("hud-gold").as_slice(),
-        asset!("hud-elixir").as_slice(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let hit = find(f, png, [0.53, 0., 1., 0.30])
-            .ok_or_else(|| anyhow!("{} storage bar is missing", Resource::ALL[index].name()))?;
-        let mut colored = 0;
-        let mut recognized = 0;
-        for n in 0..100 {
-            let x = hit.center[0] + (-5.78 + (f64::from(n) + 0.5) * 5.29 / 100.) * hit.size[0];
-            let mut color = 0;
-            let mut empty = 0;
-            for dy in [-0.26, -0.22, 0.24, 0.28] {
-                let px = (x * f.width as f64) as usize;
-                let py = ((hit.center[1] + dy * hit.size[1]) * f.height as f64) as usize;
-                ensure!(
-                    px < f.width && py < f.height,
-                    "Storage bar outside the captured window"
-                );
-                let at = (py * f.width + px) * 3;
-                let [b, g, r] = [f.bgr[at], f.bgr[at + 1], f.bgr[at + 2]];
-                let filled = if index == 0 {
-                    r > 142 && g > 95 && g.saturating_sub(b) > 50 && r >= g
-                } else {
-                    r > 110 && b.saturating_sub(g) > 40 && r.saturating_sub(g) > 48
-                };
-                color += usize::from(filled);
-                empty +=
-                    usize::from(r.max(g).max(b) - r.min(g).min(b) < 35 && (35..195).contains(&r));
-            }
-            colored += u8::from(color >= 2);
-            recognized += usize::from(color >= 2 || empty >= 2);
+pub(super) fn storage_bar(f: &Frame, resource: Resource) -> Result<u8> {
+    let png = match resource {
+        Resource::Gold => asset!("hud-gold").as_slice(),
+        Resource::Elixir => asset!("hud-elixir").as_slice(),
+    };
+    let hit = find(f, png, [0.53, 0., 1., 0.30])
+        .ok_or_else(|| anyhow!("{} storage bar is missing", resource.name()))?;
+    let mut samples = [false; 100];
+    let mut recognizable = 0;
+    for (n, sample) in samples.iter_mut().enumerate() {
+        let x = hit.center[0] + (-5.78 + (n as f64 + 0.5) * 5.29 / 100.) * hit.size[0];
+        let mut color = 0;
+        let mut empty = 0;
+        let mut lightest = 0;
+        let mut darkest = 255;
+        for dy in [-0.26, -0.22, 0.24, 0.28] {
+            let px = (x * f.width as f64) as usize;
+            let py = ((hit.center[1] + dy * hit.size[1]) * f.height as f64) as usize;
+            ensure!(
+                px < f.width && py < f.height,
+                "Storage bar outside the captured window"
+            );
+            let at = (py * f.width + px) * 3;
+            let [b, g, r] = [f.bgr[at], f.bgr[at + 1], f.bgr[at + 2]];
+            let luminance = (u16::from(r) + 2 * u16::from(g) + u16::from(b)) / 4;
+            lightest = lightest.max(luminance);
+            darkest = darkest.min(luminance);
+            let filled = if resource == Resource::Gold {
+                r > 142 && g > 95 && g.saturating_sub(b) > 50 && r >= g
+            } else {
+                r > 110 && b.saturating_sub(g) > 40 && r.saturating_sub(g) > 48
+            };
+            color += usize::from(filled);
+            empty += usize::from(r.max(g).max(b) - r.min(g).min(b) < 35 && (35..195).contains(&r));
         }
-        ensure!(
-            recognized >= 90,
-            "Could not read the {} storage fill",
-            Resource::ALL[index].name()
-        );
-        fill[index] = colored;
+        *sample = color >= 2;
+        // Scenery shows through the empty bar. Its upper highlight and lower
+        // shadow remain visible even when the background is blue or green.
+        recognizable += usize::from(*sample || empty >= 2 || lightest - darkest >= 20);
     }
-    Ok(fill)
+    // Fit a single transition from empty to filled. Isolated terrain colors
+    // and price glyphs should not move the measured boundary.
+    let mut errors = samples.iter().filter(|&&on| !on).count() as i32;
+    let (mut best, mut boundary) = (errors, 0);
+    for (i, &on) in samples.iter().enumerate() {
+        errors += if on { 1 } else { -1 };
+        if errors < best {
+            best = errors;
+            boundary = i + 1;
+        }
+    }
+    ensure!(
+        recognizable >= 90 && best <= 10,
+        "Could not read the {} storage fill",
+        resource.name()
+    );
+    Ok((100 - boundary) as u8)
+}
+
+#[cfg(test)]
+pub(super) fn storage_fill(f: &Frame) -> Result<[u8; 2]> {
+    Ok([
+        storage_bar(f, Resource::Gold)?,
+        storage_bar(f, Resource::Elixir)?,
+    ])
 }
 
 #[derive(Clone, Copy)]

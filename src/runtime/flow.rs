@@ -10,14 +10,29 @@ pub(super) enum Sample {
     Panel(Option<[i64; 2]>),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum ProgressCheck {
+    #[default]
+    Ordinary,
+    Verified(String),
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NextRoute {
+    Touch,
+    Window(usize),
+}
+
 pub(super) trait FlowIo {
     fn now(&self) -> f64;
     fn alive(&self) -> bool;
-    fn progress_base(&self) -> Option<String>;
+    fn progress_base(&mut self) -> Result<ProgressCheck>;
     fn sleep(&mut self, seconds: f64);
     fn panel_visible(&mut self) -> Result<bool>;
     fn sample(&mut self, unchanged: Option<[i64; 2]>) -> Result<Sample>;
-    fn click(&mut self, target: usize) -> Result<bool>;
+    fn touch_available(&self) -> bool;
+    fn click(&mut self, route: NextRoute) -> Result<bool>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,19 +112,33 @@ pub(super) fn click_and_confirm(
     expected: [i64; 2],
 ) -> Result<ClickResult> {
     let mut last_posted = None;
-    for &target in targets {
+    // Touch addresses the desktop point, so trying it once per child would
+    // only repeat the same unconfirmed input. Then try each actual HWND.
+    let touch = targets
+        .first()
+        .copied()
+        .filter(|_| io.touch_available())
+        .map(|target| (target, NextRoute::Touch));
+    let windows = targets
+        .iter()
+        .map(|&target| (target, NextRoute::Window(target)));
+    for (attempt, (target, route)) in touch.into_iter().chain(windows).enumerate() {
         if !io.alive() {
             return Ok(ClickResult::Cancelled(last_posted));
         }
-        if let Some(previous) = last_posted {
+        if attempt > 0 {
             // A late response may arrive between candidate input surfaces.
             match io.sample(None)? {
-                Sample::NoPanel => return Ok(ClickResult::Accepted(previous)),
-                Sample::Panel(Some(pair)) if pair == expected => {
-                    if let Some(reason) = io.progress_base() {
-                        return Ok(ClickResult::Progress(reason));
-                    }
+                Sample::NoPanel => {
+                    return Ok(
+                        last_posted.map_or(ClickResult::Changed(None), ClickResult::Accepted)
+                    );
                 }
+                Sample::Panel(Some(pair)) if pair == expected => match io.progress_base()? {
+                    ProgressCheck::Verified(reason) => return Ok(ClickResult::Progress(reason)),
+                    ProgressCheck::Changed => return Ok(ClickResult::Changed(last_posted)),
+                    ProgressCheck::Ordinary => {}
+                },
                 Sample::Panel(_) => return Ok(ClickResult::Changed(last_posted)),
             }
         }
@@ -119,7 +148,7 @@ pub(super) fn click_and_confirm(
         if !io.alive() {
             return Ok(ClickResult::Cancelled(last_posted));
         }
-        if !io.click(target)? {
+        if !io.click(route)? {
             continue;
         }
         last_posted = Some(target);
@@ -171,7 +200,10 @@ mod tests {
         clicks: Vec<(usize, f64)>,
         accepted: Option<usize>,
         hides_at: Option<f64>,
-        progress: bool,
+        progress: ProgressCheck,
+        decline_first_click: bool,
+        try_touch: bool,
+        touches: usize,
         reveal_at: f64,
     }
     impl FlowIo for Fake {
@@ -181,8 +213,8 @@ mod tests {
         fn alive(&self) -> bool {
             self.cancel_at.is_none_or(|at| self.time < at)
         }
-        fn progress_base(&self) -> Option<String> {
-            self.progress.then(|| "progress base".to_string())
+        fn progress_base(&mut self) -> Result<ProgressCheck> {
+            Ok(self.progress.clone())
         }
         fn sleep(&mut self, seconds: f64) {
             self.time += seconds;
@@ -208,8 +240,18 @@ mod tests {
                 .pop_front()
                 .unwrap_or(Sample::Panel(Some([12, 34]))))
         }
-        fn click(&mut self, target: usize) -> Result<bool> {
+        fn touch_available(&self) -> bool {
+            self.try_touch
+        }
+        fn click(&mut self, route: NextRoute) -> Result<bool> {
+            let NextRoute::Window(target) = route else {
+                self.touches += 1;
+                return Ok(true);
+            };
             self.clicks.push((target, self.time));
+            if self.decline_first_click && self.clicks.len() == 1 {
+                return Ok(false);
+            }
             if self.accepted == Some(target) {
                 self.hides_at = Some(self.time);
             }
@@ -242,6 +284,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
     #[test]
     fn search_keeps_reading_and_confirming_during_a_long_task_switch() -> Result<()> {
         use windows_sys::Win32::UI::{
@@ -284,9 +327,58 @@ mod tests {
     }
 
     #[test]
+    fn changed_opponent_after_manual_input_prevents_stale_next() -> Result<()> {
+        for (sample, progress) in [
+            (Sample::Panel(Some([99, 88])), ProgressCheck::Ordinary),
+            (Sample::Panel(Some([12, 34])), ProgressCheck::Changed),
+        ] {
+            let mut io = Fake {
+                decline_first_click: true,
+                samples: [sample].into(),
+                progress,
+                ..Fake::default()
+            };
+            assert_eq!(
+                click_and_confirm(&mut io, &[1, 2], [12, 34])?,
+                ClickResult::Changed(None)
+            );
+            assert_eq!(io.clicks, [(1, 0.0)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_foreground_touch_falls_back_to_the_window_after_verification() -> Result<()> {
+        let mut io = Fake {
+            try_touch: true,
+            accepted: Some(1),
+            ..Fake::default()
+        };
+        assert_eq!(
+            click_and_confirm(&mut io, &[1], [12, 34])?,
+            ClickResult::Accepted(1)
+        );
+        assert_eq!(io.touches, 1);
+        assert_eq!(io.clicks.len(), 1);
+        assert!(io.clicks[0].1 >= CLICK_TIMEOUT);
+
+        let mut late = Fake {
+            try_touch: true,
+            transition: [Sample::NoPanel].into(),
+            ..Fake::default()
+        };
+        assert_eq!(
+            click_and_confirm(&mut late, &[1], [12, 34])?,
+            ClickResult::Accepted(1)
+        );
+        assert!(late.clicks.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn progress_during_confirmation_prevents_fallback_click() -> Result<()> {
         let mut io = Fake {
-            progress: true,
+            progress: ProgressCheck::Verified("progress base".into()),
             ..Fake::default()
         };
         assert_eq!(

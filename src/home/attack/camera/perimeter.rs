@@ -86,6 +86,29 @@ impl Route {
             })
             .collect()
     }
+
+    fn visible_points(&self, offset: Point) -> Result<Vec<Point>> {
+        if let Ok(all) = self.project(offset) {
+            return Ok(all);
+        }
+        let visible: Vec<_> = self
+            .world
+            .iter()
+            .filter_map(|p| {
+                let at = [p[0] + offset[0], p[1] + offset[1]];
+                clear_of_hud(at).then_some(at)
+            })
+            .collect();
+        // Preserve enough of the original scouted half to distribute the wave.
+        // Reuse only those verified sites that project clear of the HUD.
+        ensure!(
+            visible.len() >= self.world.len().div_ceil(2).max(1),
+            "Too little of the scouted perimeter is visible"
+        );
+        Ok((0..self.world.len())
+            .map(|i| visible[i * visible.len() / self.world.len()])
+            .collect())
+    }
 }
 
 pub(in crate::home::attack) struct Perimeter {
@@ -227,10 +250,10 @@ impl Perimeter {
             ),
         };
         io.step(step);
-        io.drag(from, to, Duration::from_millis(48))?;
+        io.drag(from, to, Duration::from_millis(120))?;
         let mut previous = None;
-        for _ in 0..9 {
-            io.wait(Duration::from_millis(24))?;
+        for _ in 0..18 {
+            io.wait(Duration::from_millis(35))?;
             let frame = io.frame()?;
             if !battle_hud(&frame) {
                 previous = None;
@@ -262,7 +285,11 @@ impl Perimeter {
 
     pub(in crate::home::attack) fn half_visible(&self, frame: &Frame, half: Half) -> Result<()> {
         if self.routes.iter().any(|route| route.half == half) {
-            return self.routes_visible(frame, half);
+            let offset = self.frame_offset(frame)?;
+            for route in self.routes.iter().filter(|r| r.half == half) {
+                route.visible_points(offset)?;
+            }
+            return Ok(());
         }
         self.points(frame, half, 6, false)
             .context("Scouting the troop line")?;
@@ -281,7 +308,7 @@ impl Perimeter {
             battle_hud(&frame),
             "Battle controls disappeared before positioning the camera"
         );
-        if self.half == Some(half) && self.half_visible(&frame, half).is_ok() {
+        if self.half_visible(&frame, half).is_ok() {
             return Ok(frame);
         }
         self.receive(&frame)?;
@@ -388,7 +415,7 @@ impl Perimeter {
             .iter()
             .find(|r| r.half == half && r.inward == inward && r.world.len() == count)
         {
-            return route.project(self.frame_offset(frame)?);
+            return route.visible_points(self.frame_offset(frame)?);
         }
         let levels = self
             .levels()
@@ -464,18 +491,19 @@ impl Perimeter {
                 }
             }
         }
-        for (i, section) in sections.iter_mut().enumerate() {
+        for section in &mut sections {
             section.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let span = section
-                .last()
-                .zip(section.first())
-                .map_or(0., |(b, a)| b.0 - a.0);
-            ensure!(
-                span > if i == 1 { 0.22 } else { 0.06 },
-                "Insufficient verified open ground along perimeter section {} of {half:?}",
-                i + 1
-            );
         }
+        let spans = sections.each_ref().map(|s| {
+            s.last()
+                .zip(s.first())
+                .map_or(0., |(last, first)| last.0 - first.0)
+        });
+        ensure!(
+            spans.iter().sum::<f64>() >= 0.28,
+            "Insufficient verified open ground across the {half:?} perimeter"
+        );
+        let all_sites: Vec<_> = sections.iter().flatten().copied().collect();
         let mut chosen = Vec::with_capacity(count);
         let mut placed_at: Vec<f64> = Vec::with_capacity(count);
         for i in 0..count {
@@ -489,11 +517,15 @@ impl Perimeter {
             };
             // Obstacles can interrupt an edge. Use a different verified site
             // when several equally spaced targets land in the same interruption.
+            let pool = if spans[group] > if group == 1 { 0.22 } else { 0.06 } {
+                &sections[group]
+            } else {
+                &all_sites
+            };
             let nearest = [0.6 / count as f64, 0.002, 0.]
                 .into_iter()
                 .find_map(|separation| {
-                    sections[group]
-                        .iter()
+                    pool.iter()
                         .filter(|candidate| {
                             placed_at
                                 .iter()

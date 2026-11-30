@@ -64,6 +64,15 @@ fn local_anchor(target: HWND, origin: [i32; 2], point: [i32; 2]) -> Result<Clien
     })
 }
 
+pub fn frame_anchor(game: GameWindow, size: [usize; 2], point: [i32; 2]) -> Result<ClientAnchor> {
+    let _dpi = DpiContext::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+    ensure!(
+        in_frame(size, point),
+        "Next position is outside the captured frame"
+    );
+    local_anchor(game.hwnd(), frame_origin(game, size)?, point)
+}
+
 fn in_frame(size: [usize; 2], point: [i32; 2]) -> bool {
     (0..2).all(|i| point[i] >= 0 && (point[i] as usize) < size[i])
 }

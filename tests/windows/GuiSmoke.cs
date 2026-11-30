@@ -395,9 +395,11 @@ public static class HarvesterGuiSmoke
                     Click(window, 330, 238);
                     Send(window, 0x100, new IntPtr(0x28), new IntPtr(1));
                     Send(window, 0x100, new IntPtr(0x0D), new IntPtr(1));
-                    EditField(window, 355, 485, "7.5", 0x0D);
-                    EditField(window, 355, 380, "321", 0x0D);
-                    EditField(window, 355, 380, "912", 0x1B);
+                    EditField(window, 355, 502, "7.5", 0x0D);
+                    EditField(window, 355, 373, "250", 0x0D);
+                    Require(Threshold("attack_click_delay_ms") == 250, "Attack click delay did not persist from Settings");
+                    EditField(window, 355, 416, "321", 0x0D);
+                    EditField(window, 355, 416, "912", 0x1B);
                     SwitchTabByKeyboard(window, 1);
                     Thread.Sleep(300);
                     using (Capture(window, Path.Combine(output, "home.png"))) { }

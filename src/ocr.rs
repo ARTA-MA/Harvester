@@ -227,13 +227,33 @@ impl OcrEngine {
     pub(crate) fn read_verified_number(&mut self, crop: &Frame) -> Result<Option<i64>> {
         let raw = self.read_raw(crop)?;
         let binary = self.read_logits(&imaging::prep(crop, true))?;
-        Ok(
-            if raw.value == binary.value || (raw.confidence >= 0.92 && binary.confidence < 0.75) {
-                raw.value
-            } else {
-                None
-            },
-        )
+        if raw.value == binary.value {
+            return Ok(raw.value);
+        }
+        // Gold fill and village scenery can become part of a digit in Otsu's
+        // monochrome view. Isolate the neutral white lettering on a dark pad.
+        let mut glyphs = Frame::solid(crop.width + 8, crop.height + 8, [0; 3]);
+        for (i, &[b, g, r]) in crop.bgr.as_chunks::<3>().0.iter().enumerate() {
+            let low = b.min(g).min(r);
+            if low > 160 && b.max(g).max(r) - low < 45 {
+                let j = ((i / crop.width + 4) * glyphs.width + i % crop.width + 4) * 3;
+                glyphs.bgr[j..j + 3].fill(low.saturating_sub(160).saturating_mul(3));
+            }
+        }
+        let text = self.read_raw(&glyphs)?;
+        if text.value.is_some() && text.confidence >= 0.85 {
+            for other in [&raw, &binary] {
+                if other.value == text.value && other.confidence >= 0.85 {
+                    return Ok(text.value);
+                }
+            }
+        }
+        // Preserve the clear color reading when both alternative views are weak.
+        Ok((raw.confidence >= 0.92
+            && binary.confidence < 0.75
+            && (text.confidence < 0.85 || text.value == raw.value))
+            .then_some(raw.value)
+            .flatten())
     }
     pub fn read_one(&mut self, crop: &Frame, kind: &str, narrow: Option<&Frame>) -> Result<Read> {
         let color = imaging::color_mask(crop, kind);
@@ -282,7 +302,7 @@ impl OcrEngine {
         };
         let progress = imaging::progress_scores(&normalized);
         Ok(
-            serde_json::json!({"width":normalized.width,"height":normalized.height,"boxes":boxes,"gold":pair.map(|v|v[0]),"elixir":pair.map(|v|v[1]),"progress":{"hit":progress.hit(),"cluster":progress.cluster,"blobs":progress.blobs,"group":progress.group,"reason":progress.reason()}}),
+            serde_json::json!({"width":normalized.width,"height":normalized.height,"boxes":boxes,"gold":pair.map(|v|v[0]),"elixir":pair.map(|v|v[1]),"progress":{"hit":progress.hit(),"cluster":progress.cluster,"blobs":progress.blobs,"group":progress.group,"wall_grid":progress.wall_grid,"reason":progress.reason()}}),
         )
     }
     pub fn benchmark_selected(&mut self, runs: usize) -> Result<f64> {

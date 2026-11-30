@@ -413,7 +413,7 @@ pub(super) fn deploy_wave(
         let points = route(session, &frame)?;
         ensure!(!points.is_empty(), "No verified troop placement points");
         let deployed = card.count - remaining;
-        let batch = remaining - goal;
+        let batch = io.deployment_batch(remaining - goal);
         let start = Instant::now();
         let drops: Vec<_> = (0..batch)
             .map(|j| points[(deployed + j) % points.len()])
@@ -446,7 +446,7 @@ pub(super) fn deploy_wave(
         retried = after == remaining;
         // A receiver that promotes only the primary contact needs separate
         // presses for the unspent balance, without an OCR round trip per unit.
-        session.separate_contacts |= after > goal;
+        session.separate_contacts |= after > remaining - batch;
         session.accepted |= after < remaining;
         session.pending = None;
         io.progress(format!(

@@ -28,6 +28,31 @@ pub fn touch_frame(
     points: &[[i32; 2]],
     active: impl Fn() -> bool,
 ) -> Result<bool> {
+    deliver(game, size, points, None, active)
+}
+
+pub fn touch_drag(
+    game: GameWindow,
+    size: [usize; 2],
+    from: [i32; 2],
+    to: [i32; 2],
+    duration: Duration,
+    active: impl Fn() -> bool,
+) -> Result<bool> {
+    ensure!(
+        !duration.is_zero() && duration <= Duration::from_secs(5),
+        "Invalid touch drag duration"
+    );
+    deliver(game, size, &[from], Some((to, duration)), active)
+}
+
+fn deliver(
+    game: GameWindow,
+    size: [usize; 2],
+    points: &[[i32; 2]],
+    drag: Option<([i32; 2], Duration)>,
+    active: impl Fn() -> bool,
+) -> Result<bool> {
     ensure!(
         !points.is_empty() && points.len() <= 256,
         "Invalid touch frame size"
@@ -41,6 +66,9 @@ pub fn touch_frame(
         size == [(right - left) as usize, (bottom - top) as usize],
         "Game resized before touch placement"
     );
+    if let Some((end, _)) = drag {
+        gesture_target(game, size, end)?;
+    }
     let mut contacts = Vec::with_capacity(points.len());
     for (i, &point) in points.iter().enumerate() {
         gesture_target(game, size, point)?;
@@ -72,18 +100,19 @@ pub fn touch_frame(
             return Ok(false);
         }
     }
-    let owned = || {
+    let owned = |contacts: &[POINTER_TOUCH_INFO]| {
         active()
             && unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } >= 0
             && window_rect(game.hwnd()).is_ok_and(|r| r == [left, top, right, bottom])
-            && points
-                .iter()
-                .all(|p| foreground_at(game.hwnd(), [left + p[0], top + p[1]]))
+            && contacts.iter().all(|c| {
+                let p = c.pointerInfo.ptPixelLocation;
+                foreground_at(game.hwnd(), [p.x, p.y])
+            })
     };
-    let inject = |contacts: &[POINTER_TOUCH_INFO], down: bool| -> Result<bool> {
+    let inject = |contacts: &[POINTER_TOUCH_INFO], require_owned: bool| -> Result<bool> {
         let start = Instant::now();
         loop {
-            if down && !owned() {
+            if require_owned && !owned(contacts) {
                 return Ok(false);
             }
             if unsafe { InjectTouchInput(contacts.len() as u32, contacts.as_ptr()) } != 0 {
@@ -91,7 +120,7 @@ pub fn touch_frame(
             }
             let error = unsafe { GetLastError() };
             if error != ERROR_NOT_READY || start.elapsed() >= Duration::from_millis(40) {
-                if down {
+                if require_owned {
                     return Ok(false);
                 }
                 return Err(std::io::Error::from_raw_os_error(error as i32))
@@ -106,29 +135,45 @@ pub fn touch_frame(
     // High-refresh displays can present several times between guest polls.
     // Keep all fingers stationary for a guest frame, including a contact
     // update, then release the same IDs. A focus change cancels the gesture.
+    let duration = drag.map_or(Duration::from_millis(20), |(_, duration)| duration);
+    let began = Instant::now();
     let mut canceled = false;
-    let mut update = Ok(true);
-    if contacts.len() > 1 {
-        let down_at = Instant::now();
-        for contact in &mut contacts {
-            contact.pointerInfo.pointerFlags =
-                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+    let mut update;
+    for c in &mut contacts {
+        c.pointerInfo.pointerFlags =
+            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+    }
+    loop {
+        thread::sleep(Duration::from_millis(12).min(duration.saturating_sub(began.elapsed())));
+        let elapsed = began.elapsed();
+        let last_position = contacts[0].pointerInfo.ptPixelLocation;
+        let last_area = contacts[0].rcContact;
+        if let Some((to, _)) = drag {
+            let t = (elapsed.as_secs_f64() / duration.as_secs_f64()).min(1.);
+            let [sx, sy] = points[0];
+            let x = left + sx + (f64::from(to[0] - sx) * t).round() as i32;
+            let y = top + sy + (f64::from(to[1] - sy) * t).round() as i32;
+            contacts[0].pointerInfo.ptPixelLocation = POINT { x, y };
+            contacts[0].rcContact = RECT {
+                left: x - 2,
+                top: y - 2,
+                right: x + 2,
+                bottom: y + 2,
+            };
         }
-        while down_at.elapsed() < Duration::from_millis(20) {
-            if !owned() {
-                canceled = true;
-                break;
-            }
-            if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
-                thread::yield_now();
-            }
+        update = inject(&contacts, true);
+        if !matches!(update, Ok(true)) {
+            contacts[0].pointerInfo.ptPixelLocation = last_position;
+            contacts[0].rcContact = last_area;
+            canceled = true;
+            break;
         }
-        if !canceled && owned() {
-            update = inject(&contacts, false);
+        if elapsed >= duration {
+            break;
         }
     }
     let release = POINTER_FLAG_UP
-        | if canceled || update.is_err() || !owned() {
+        | if canceled || !owned(&contacts) {
             POINTER_FLAG_CANCELED
         } else {
             0
@@ -139,5 +184,7 @@ pub fn touch_frame(
     // Always release after a successful down, including on a failed update.
     inject(&contacts, false)?;
     update?;
+    // Even a canceled contact may already have reached the guest. Returning
+    // "attempted" lets the caller verify the game before trying another input.
     Ok(true)
 }

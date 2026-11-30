@@ -79,6 +79,13 @@ fn battle_hud(f: &Frame) -> bool {
         .any(|png| button(f, png, LOWER_LEFT).is_some())
 }
 
+pub(crate) fn deployment_tap_visible(f: &Frame, at: Point) -> bool {
+    if let Some(home) = return_button(f) {
+        return (0..2).all(|i| (at[i] - home.center[i]).abs() <= home.size[i] / 2.);
+    }
+    battle_hud(f)
+}
+
 fn return_button(f: &Frame) -> Option<Hit> {
     RETURNS.iter().find_map(|png| button(f, png, RESULT))
 }
@@ -187,6 +194,17 @@ fn matchmaking_screen(f: &Frame) -> Option<MatchScreen> {
 }
 
 /// A resume may begin in the village, the battle picker, army confirmation, or scouting.
+pub(crate) fn matchmaking_recognized(f: &Frame) -> bool {
+    matchmaking_screen(f).is_some()
+}
+
+pub(crate) fn matchmaking_in_progress(f: &Frame) -> bool {
+    matches!(
+        matchmaking_screen(f),
+        Some(MatchScreen::Find(_) | MatchScreen::Attack(_) | MatchScreen::Opponent)
+    )
+}
+
 pub fn matchmake(io: &mut impl HomeIo) -> Result<()> {
     io.step("Auto Attack / identify matchmaking screen");
     let mut previous = None;
@@ -312,6 +330,18 @@ impl AttackSession {
             opponent: Some(opponent::Opponent::read(frame)?),
             ..Self::default()
         })
+    }
+
+    pub(crate) fn same_scout(&self, frame: &Frame) -> bool {
+        scout_visible(frame) && self.verify_opponent(frame).is_ok()
+    }
+
+    pub(crate) fn results_visible(&self, frame: &Frame) -> bool {
+        self.accepted && return_button(frame).is_some()
+    }
+
+    pub(crate) fn same_battle(&self, frame: &Frame) -> bool {
+        battle_hud(frame) && self.verify_opponent(frame).is_ok()
     }
 
     fn verify_opponent(&self, frame: &Frame) -> Result<()> {

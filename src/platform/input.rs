@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::{thread, time::Duration};
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, POINT, RECT, SetLastError},
-    Graphics::Gdi::{MapWindowPoints, ScreenToClient},
+    Graphics::Gdi::{ClientToScreen, MapWindowPoints, ScreenToClient},
     UI::{
         HiDpi::{
             DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -22,8 +22,8 @@ use windows_sys::Win32::{
 
 mod gesture;
 mod touch;
-pub use gesture::{WindowGesture, dispatch_gesture, game_focused, gesture_target};
-pub use touch::touch_frame;
+pub use gesture::{WindowGesture, dispatch_gesture, frame_anchor, game_focused, gesture_target};
+pub use touch::{touch_drag, touch_frame};
 
 pub fn enable_per_monitor_dpi() {
     // A launcher manifest may already have set process awareness. Input operations
@@ -90,6 +90,20 @@ pub fn next_anchor(root: HWND, regions: &Regions) -> Result<ClientAnchor> {
     from_screen(root, regions.next.context("Next button is not calibrated")?)
 }
 
+pub fn calibrated_frame_point(game: GameWindow, anchor: ClientAnchor) -> Result<[i32; 2]> {
+    let _dpi = DpiContext::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+    let [x, y] = anchor
+        .at_size(client_size(game.hwnd())?)
+        .context("Invalid Next calibration")?;
+    let mut point = POINT { x, y };
+    ensure!(
+        unsafe { ClientToScreen(game.hwnd(), &mut point) } != 0,
+        "Cannot map the Next button"
+    );
+    let [left, top, _, _] = super::window_rect(game.hwnd())?;
+    Ok([point.x - left, point.y - top])
+}
+
 fn cursor() -> Option<[i32; 2]> {
     let mut point = POINT::default();
     (unsafe { GetPhysicalCursorPos(&mut point) } != 0).then_some([point.x, point.y])
@@ -117,6 +131,28 @@ fn foreground_at(root: HWND, [x, y]: [i32; 2]) -> bool {
             && belongs_to(root, GetForegroundWindow())
             && belongs_to(root, WindowFromPoint(POINT { x, y }))
     }
+}
+
+// Let a user's click finish before inspecting or acting on the selected game.
+// This reads the button state only while the physical pointer is over this game.
+pub fn wait_for_game_click(game: GameWindow, active: impl Fn() -> bool) -> bool {
+    let mut waited = false;
+    while active()
+        && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0
+        && cursor().is_some_and(|p| foreground_at(game.hwnd(), p))
+    {
+        waited = true;
+        thread::sleep(Duration::from_millis(12));
+    }
+    if waited {
+        for _ in 0..5 {
+            if !active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+    }
+    waited
 }
 
 pub fn calibrate_next(title: &str, cancelled: impl Fn() -> bool) -> Result<Option<Calibration>> {
@@ -196,8 +232,21 @@ pub fn dispatch_next(
         return Ok(false);
     }
     let lp = ((y as u32) << 16 | x as u32) as isize;
-    for (msg, buttons) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] {
-        post_mouse(target, msg, buttons, lp)?;
+    let receiver = GameWindow::from_hwnd(target).context("Next input surface closed")?;
+    post_mouse(target, WM_MOUSEMOVE, 0, lp)?;
+    post_mouse(target, WM_LBUTTONDOWN, 1, lp)?;
+    // Let the guest sample the pressed state. A down and up queued together
+    // can both be consumed within the same emulator frame.
+    for _ in 0..4 {
+        if !active() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(12));
     }
+    ensure!(
+        receiver.is_open(),
+        "Next input surface changed before release"
+    );
+    post_mouse(target, WM_LBUTTONUP, 0, lp)?;
     Ok(true)
 }

@@ -20,7 +20,7 @@ use windows_sys::Win32::Foundation::HWND;
 
 mod flow;
 mod home;
-use flow::{ClickResult, FlowIo, Sample, Scan};
+use flow::{ClickResult, FlowIo, NextRoute, ProgressCheck, Sample, Scan};
 
 #[derive(Clone)]
 pub struct RuntimeControl {
@@ -79,6 +79,7 @@ struct Target {
     capture: WindowCapture,
     anchor: Option<ClientAnchor>,
     frame_size: [usize; 2],
+    focused: bool,
 }
 impl Target {
     fn sample_frame(&mut self) -> Result<Frame> {
@@ -86,6 +87,11 @@ impl Target {
             self.game.is_open(),
             "The selected game window closed. Choose its new window before starting another search"
         );
+        let focused = platform::game_focused(self.game);
+        if focused != self.focused {
+            self.capture = WindowCapture::new(self.game.hwnd())?;
+            self.focused = focused;
+        }
         let frame = self.capture.frame()?;
         self.frame_size = [frame.width, frame.height];
         Ok(if frame.height == 1080 {
@@ -135,6 +141,7 @@ impl FlowIo for NativeFlow<'_> {
         Ok(has_loot)
     }
     fn sample(&mut self, unchanged: Option<[i64; 2]>) -> Result<Sample> {
+        platform::wait_for_game_click(self.target.game, || self.control.is_active());
         let frame = self.target.sample_frame()?;
         let Some((wide, narrow)) = imaging::loot_crops(&frame)? else {
             return Ok(Sample::NoPanel);
@@ -168,32 +175,68 @@ impl FlowIo for NativeFlow<'_> {
         self.last_input = pair.map(|pair| (pair, crops));
         Ok(Sample::Panel(pair))
     }
-    fn progress_base(&self) -> Option<String> {
+    fn progress_base(&mut self) -> Result<ProgressCheck> {
         if !self.check_progress {
-            return None;
+            return Ok(ProgressCheck::Ordinary);
         }
-        self.last_frame.as_ref().and_then(|frame| {
-            let scores = imaging::progress_scores(frame);
-            scores.hit().then(|| scores.reason())
-        })
+        let Some(frame) = self.last_frame.as_ref() else {
+            return Ok(ProgressCheck::Ordinary);
+        };
+        let first = imaging::progress_scores(frame);
+        if !first.hit() {
+            return Ok(ProgressCheck::Ordinary);
+        }
+        let Ok(scout) = crate::home::attack::AttackSession::qualified(frame) else {
+            return Ok(ProgressCheck::Ordinary);
+        };
+        for _ in 0..2 {
+            self.sleep(0.10);
+            if !self.alive() {
+                return Ok(ProgressCheck::Changed);
+            }
+            let fresh = self.target.sample_frame()?;
+            if !scout.same_scout(&fresh) {
+                return Ok(ProgressCheck::Changed);
+            }
+            let next = imaging::progress_scores(&fresh);
+            if !first.consistent_with(&next) {
+                return Ok(ProgressCheck::Ordinary);
+            }
+            self.last_frame = Some(fresh);
+        }
+        Ok(ProgressCheck::Verified(first.reason()))
     }
-    fn click(&mut self, target: usize) -> Result<bool> {
-        if let Some((size, at)) = self.visible_next {
-            return platform::dispatch_gesture(
-                self.target.game,
-                target as HWND,
-                size,
-                platform::WindowGesture::Tap(at),
-                || self.control.is_active(),
-            );
+    fn touch_available(&self) -> bool {
+        platform::game_focused(self.target.game)
+    }
+    fn click(&mut self, route: NextRoute) -> Result<bool> {
+        let game = self.target.game;
+        if platform::wait_for_game_click(game, || self.control.is_active()) {
+            return Ok(false);
         }
-        let anchor = self
-            .target
-            .anchor
-            .context("Next button is not calibrated")?;
-        platform::dispatch_next(self.target.game, target as HWND, anchor, || {
-            self.control.is_active()
-        })
+        let active = || self.control.is_active();
+        let calibration = || self.target.anchor.context("Next button is not calibrated");
+        match route {
+            NextRoute::Touch => {
+                let (size, point) = if let Some(visual) = self.visible_next {
+                    visual
+                } else {
+                    (
+                        self.target.frame_size,
+                        platform::calibrated_frame_point(game, calibration()?)?,
+                    )
+                };
+                platform::touch_frame(game, size, &[point], active)
+            }
+            NextRoute::Window(target) => {
+                let anchor = if let Some((size, point)) = self.visible_next {
+                    platform::frame_anchor(game, size, point)?
+                } else {
+                    calibration()?
+                };
+                platform::dispatch_next(game, target as HWND, anchor, active)
+            }
+        }
     }
 }
 
@@ -203,6 +246,7 @@ struct SearchState {
     total: u64,
     cached_target: Option<usize>,
     pending: Option<PendingSkip>,
+    retried_next: Option<[i64; 2]>,
 }
 struct PendingSkip {
     target: usize,
@@ -210,6 +254,7 @@ struct PendingSkip {
 }
 impl SearchState {
     fn confirmed(&mut self, target: usize, now: f64, report: &mut impl FnMut(RuntimeEvent)) {
+        self.retried_next = None;
         self.cached_target = Some(target);
         self.budget.clicked(now);
         self.total += 1;
@@ -256,18 +301,31 @@ fn inspect_base(
     };
     if let Some(pending) = state.pending.take() {
         if !saw_clouds && pair == pending.pair {
-            return Ok(Outcome::Pause(
-                "previous Next click is still unconfirmed; resume to retry".into(),
-            ));
+            if state.retried_next == Some(pair) {
+                return Ok(Outcome::Pause(
+                    "Next still has no visible effect after retry".into(),
+                ));
+            }
+            state.retried_next = Some(pair);
+            state.cached_target = None;
+        } else {
+            state.confirmed(pending.target, io.now(), report);
         }
-        state.confirmed(pending.target, io.now(), report);
     }
     while io.alive() {
         report(RuntimeEvent::Reading {
             gold: pair[0],
             elixir: pair[1],
         });
-        let progress = io.progress_base();
+        let progress = if cfg.matches(pair) {
+            None
+        } else {
+            match io.progress_base()? {
+                ProgressCheck::Ordinary => None,
+                ProgressCheck::Verified(reason) => Some(reason),
+                ProgressCheck::Changed => return Ok(Outcome::Continue),
+            }
+        };
         if !io.alive() {
             return Ok(Outcome::Continue);
         }
@@ -308,9 +366,17 @@ fn inspect_base(
                     progress: Some(reason),
                 });
             }
+            ClickResult::Rejected if state.retried_next != Some(pair) => {
+                state.retried_next = Some(pair);
+                state.cached_target = None;
+                report(RuntimeEvent::Step(
+                    "Next unchanged; rechecking opponent and input surface".into(),
+                ));
+                return Ok(Outcome::Continue);
+            }
             ClickResult::Rejected => {
                 return Ok(Outcome::Pause(
-                    "The game did not respond to the window-targeted Next click. Check its calibration and support for window messages".into(),
+                    "Next remained visible on the same opponent after input retries. Check the Next calibration and resume".into(),
                 ));
             }
         }
@@ -423,6 +489,7 @@ fn search(
                         game,
                         anchor,
                         frame_size: [0; 2],
+                        focused: platform::game_focused(game),
                         capture: WindowCapture::new(game.hwnd())?,
                     };
                     if let Some(placement) = placement.as_mut() {
@@ -452,7 +519,7 @@ fn search(
                 ocr,
                 control,
                 clock,
-                check_progress: cfg.stop_on_progress_base,
+                check_progress: cfg.auto_attack && cfg.stop_on_progress_base,
                 auto_attack: cfg.auto_attack,
                 visible_next: None,
                 last_frame: None,
@@ -473,6 +540,13 @@ fn search(
                             home::mode(cfg, game)
                         ))
                     }
+                    Err(error) if session.can_retry(&mut io) => {
+                        events(RuntimeEvent::Step(format!(
+                            "{} / same game state verified; resuming ({error:#})",
+                            session.step
+                        )));
+                        Outcome::Continue
+                    }
                     Err(error) => {
                         session.interrupted();
                         Outcome::Pause(format!(
@@ -481,7 +555,10 @@ fn search(
                             home::mode(cfg, game)
                         ))
                     }
-                    Ok(other) => other,
+                    Ok(other) => {
+                        session.advanced();
+                        other
+                    }
                 }
             } else {
                 match inspect_base(&mut io, cfg, &mut state, events) {
@@ -504,29 +581,20 @@ fn search(
                     was_active = false;
                     platform::beep(500, 400);
                 }
-                Outcome::Matched { pair, progress } => {
+                Outcome::Matched { pair, .. } => {
                     control.pause();
                     was_active = false;
                     target.take();
                     if let Some(placement) = placement.as_mut() {
                         placement.restore()?;
                     }
-                    let reason = progress
-                        .as_ref()
-                        .map_or_else(|| "MATCH".into(), |s| format!("PROGRESS BASE ({s})"));
                     events(RuntimeEvent::Match {
                         gold: pair[0],
                         elixir: pair[1],
-                        reason,
+                        reason: "MATCH".into(),
                     });
-                    if progress.is_some() {
-                        platform::beep(900, 150);
-                        platform::beep(900, 150);
-                        platform::beep(1500, 300);
-                    } else {
-                        platform::beep(1200, 200);
-                        platform::beep(1600, 300);
-                    }
+                    platform::beep(1200, 200);
+                    platform::beep(1600, 300);
                 }
             }
         }

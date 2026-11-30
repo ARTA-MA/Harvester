@@ -59,6 +59,7 @@ function New-ReleaseFiles([string]$Destination, [string]$archive, [string]$check
     Copy-Payload $Executable 'Harvester.exe'
     Copy-Payload (Join-Path $root 'config.example.json') 'config.json'
     Copy-Payload (Join-Path $root 'media/dashboard.png') 'media/dashboard.png'
+    Copy-Payload (Join-Path $root 'media/scouting-session.png') 'media/scouting-session.png'
     foreach ($name in @('README.md','CHANGELOG.md','LICENSE')) { Copy-Payload (Join-Path $root $name) $name }
     foreach ($folder in @('assets/models','assets/selftest','tests/fixtures/screenshots')) {
         Get-ChildItem -LiteralPath (Join-Path $root $folder) -File | Sort-Object Name | ForEach-Object { Copy-Payload $_.FullName (Join-Path $folder $_.Name) }

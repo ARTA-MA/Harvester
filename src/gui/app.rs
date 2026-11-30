@@ -51,6 +51,7 @@ pub enum Field {
     Elixir,
     Skips,
     WallStorage,
+    AttackDelay,
     Timeout,
     PanelTimeout,
 }
@@ -60,6 +61,7 @@ impl Field {
             Self::Gold => "Minimum gold",
             Self::Elixir => "Minimum elixir",
             Self::Skips => "Maximum skips",
+            Self::AttackDelay => "Delay between attack clicks (ms)",
             Self::WallStorage => "Wall trigger (% full)",
             Self::Timeout => "Read stability timeout (seconds)",
             Self::PanelTimeout => "Loot detection timeout (seconds)",
@@ -283,6 +285,7 @@ impl Dashboard {
             Field::Gold => self.cfg.min_gold.to_string(),
             Field::Elixir => self.cfg.min_elixir.to_string(),
             Field::Skips => self.cfg.max_skips.to_string(),
+            Field::AttackDelay => self.cfg.attack_click_delay_ms.to_string(),
             Field::WallStorage => self.cfg.wall_storage_percent.to_string(),
             Field::Timeout => self.cfg.stable_timeout.to_string(),
             Field::PanelTimeout => self.cfg.panel_timeout.to_string(),
@@ -291,6 +294,15 @@ impl Dashboard {
     pub fn apply_text(&mut self, f: Field, value: &str) -> Result<()> {
         let s = value.trim();
         match f {
+            Field::AttackDelay => {
+                let ms = s
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n <= Config::MAX_ATTACK_DELAY_MS);
+                self.cfg.attack_click_delay_ms = ms.ok_or_else(|| {
+                    anyhow::anyhow!("Enter 0 to {} milliseconds", Config::MAX_ATTACK_DELAY_MS)
+                })?;
+            }
             Field::WallStorage => {
                 let threshold = s
                     .replace([',', ' '], "")

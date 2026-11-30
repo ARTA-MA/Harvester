@@ -1,6 +1,6 @@
 use super::HomeIo;
 use crate::imaging::Frame;
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::time::Duration;
 
 mod screen;
@@ -26,12 +26,19 @@ impl Resource {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Refusal {
+    BusyBuilder,
+    Shortage,
+}
+
 #[derive(Clone, Copy)]
 struct Purchase {
     resource: Resource,
     before: [i64; 2],
     price: i64,
     confirmed: bool,
+    refused: Option<Refusal>,
 }
 impl Purchase {
     fn settled(self, now: [i64; 2]) -> bool {
@@ -48,8 +55,33 @@ pub struct Round {
     completed: u32,
     pending: Option<Purchase>,
     draining: bool,
+    // A shortage at this price can still allow a cheaper wall.
+    rejected_price: [Option<i64>; 2],
+    busy: [bool; 2],
 }
 impl Round {
+    fn eligible(&self, r: Resource, balances: [i64; 2], cost: i64) -> bool {
+        r.balance(balances) >= cost
+            && !self.busy[r as usize]
+            && self.rejected_price[r as usize].is_none_or(|limit| cost < limit)
+    }
+
+    pub fn can_resume_from(&self, f: &Frame) -> bool {
+        if self.pending.is_some() {
+            return screen::dialog(f)
+                || refusal(f).is_some()
+                || screen::header(f).is_some()
+                || screen::home(f);
+        }
+        !screen::dialog(f)
+            && refusal(f).is_none()
+            && (screen::header(f).is_some() || screen::home(f))
+    }
+
+    pub fn active(&self) -> bool {
+        self.draining || self.pending.is_some()
+    }
+
     pub fn completed(&self) -> u32 {
         self.completed
     }
@@ -131,14 +163,58 @@ fn reject_dialogs(f: &Frame) -> Result<()> {
     Ok(())
 }
 
-fn rejected_purchase(f: &Frame, round: &mut Round) -> Result<()> {
-    if let Err(reason) = reject_dialogs(f) {
-        // An explicit game refusal ends the transaction. The pending intent
-        // remains latched for ambiguous frames and interrupted delivery.
-        round.pending = None;
-        return Err(reason);
+fn refusal(f: &Frame) -> Option<Refusal> {
+    if screen::goblin(f) {
+        Some(Refusal::BusyBuilder)
+    } else if screen::need(f) {
+        Some(Refusal::Shortage)
+    } else {
+        None
     }
-    Ok(())
+}
+
+// Keep the refusal in the checkpoint until the original wallet is visible.
+// A Pause just after closing the prompt must not replay the purchase.
+fn dismiss_refusal(io: &mut impl HomeIo, round: &mut Round, f: &Frame) -> Result<bool> {
+    let purchase = round.pending.context("Missing wall attempt")?;
+    let visible = refusal(f);
+    let Some(reason) = purchase.refused.or(visible) else {
+        return Ok(false);
+    };
+    round.pending.as_mut().unwrap().refused = Some(reason);
+    if visible.is_some() {
+        io.step("Walls / dismiss gem offer");
+        let close = screen::refusal_close(f)
+            .context("Cannot identify the red close button on the gem offer")?;
+        io.tap(close)?;
+    }
+    let mut stable = 0;
+    for _ in 0..14 {
+        let view = frame_after(io, 150)?;
+        if refusal(&view).is_none()
+            && !screen::dialog(&view)
+            && (screen::header(&view).is_some() || screen::home(&view))
+            && screen::balances(io, &view).is_ok_and(|n| n == purchase.before)
+        {
+            stable += 1;
+            if stable == 2 {
+                let index = purchase.resource as usize;
+                match reason {
+                    Refusal::BusyBuilder => round.busy[index] = true,
+                    Refusal::Shortage => round.rejected_price[index] = Some(purchase.price),
+                }
+                round.pending = None;
+                io.progress(format!(
+                    "Walls / {} offer declined; wallet unchanged",
+                    purchase.resource.name()
+                ));
+                return Ok(true);
+            }
+        } else {
+            stable = 0;
+        }
+    }
+    bail!("Could not verify the wallet after dismissing the gem offer")
 }
 
 fn settle(io: &mut impl HomeIo, round: &mut Round) -> Result<()> {
@@ -150,7 +226,9 @@ fn settle(io: &mut impl HomeIo, round: &mut Round) -> Result<()> {
         let mut confirmation = None;
         for _ in 0..10 {
             let f = frame_after(io, 160)?;
-            rejected_purchase(&f, round)?;
+            if dismiss_refusal(io, round, &f)? {
+                return Ok(());
+            }
             if screen::dialog(&f) {
                 confirmation = Some(screen::confirm(io, &f, p.resource, p.price)?);
                 break;
@@ -169,7 +247,9 @@ fn settle(io: &mut impl HomeIo, round: &mut Round) -> Result<()> {
     let mut matches = 0;
     for _ in 0..16 {
         let f = frame_after(io, 230)?;
-        rejected_purchase(&f, round)?;
+        if dismiss_refusal(io, round, &f)? {
+            return Ok(());
+        }
         // Bright, normal HUD plus the exact same debit on two independent
         // captures proves the transaction completed (the animated counter
         // can otherwise briefly cross the expected balance).
@@ -177,6 +257,8 @@ fn settle(io: &mut impl HomeIo, round: &mut Round) -> Result<()> {
         if valid && screen::balances(io, &f).is_ok_and(|n| p.settled(n)) {
             matches += 1;
             if matches == 2 {
+                // A free purchase proves the builder is available again.
+                round.busy = [false; 2];
                 round.completed += 1;
                 round.pending = None;
                 return Ok(());
@@ -266,7 +348,10 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
     let balances = screen::balances(io, frame)?;
     for row in rows {
         let cost = list.cost(io, frame, &row)?;
-        if balances.into_iter().all(|b| b < cost) {
+        if !Resource::ALL
+            .into_iter()
+            .any(|r| round.eligible(r, balances, cost))
+        {
             continue;
         }
         io.step("Walls / select Wall entry");
@@ -300,7 +385,7 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
         );
         let best = offers
             .into_iter()
-            .filter(|(r, _)| r.balance(before) >= cost)
+            .filter(|(r, _)| round.eligible(*r, before, cost))
             .max_by_key(|(r, _)| r.balance(before));
         if let Some((resource, point)) = best {
             io.step("Walls / open upgrade with selected resource");
@@ -309,6 +394,7 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
                 before,
                 price: cost,
                 confirmed: false,
+                refused: None,
             });
             io.tap(point)?;
             settle(io, round)?;
@@ -316,6 +402,30 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
         }
     }
     Ok(false)
+}
+
+fn triggered(io: &mut impl HomeIo, mut frame: Frame, threshold: u8) -> Result<bool> {
+    let mut retries = 3;
+    loop {
+        let readings = Resource::ALL.map(|r| screen::storage_bar(&frame, r));
+        let full = readings
+            .iter()
+            .any(|v| v.as_ref().is_ok_and(|&n| n >= threshold));
+        if full || readings.iter().all(Result::is_ok) {
+            let [gold, elixir] =
+                readings.map(|v| v.map_or_else(|_| "unreadable".into(), |n| format!("{n}%")));
+            io.progress(format!(
+                "Walls / gold {gold} and elixir {elixir} (trigger {threshold}%)"
+            ));
+            return Ok(full);
+        }
+        if retries == 0 {
+            let [gold, elixir] = readings;
+            return Ok(gold?.max(elixir?) >= threshold);
+        }
+        retries -= 1;
+        frame = frame_after(io, 150)?;
+    }
 }
 
 pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()> {
@@ -332,34 +442,38 @@ pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()>
         } else {
             ensure!(screen::home(&frame), "Home Village storage HUD is missing");
         }
-        let [gold, elixir] = screen::storage_fill(&frame)?;
-        io.progress(format!(
-            "Walls / gold {gold}% and elixir {elixir}% (trigger {threshold}%)"
-        ));
-        if gold.max(elixir) < threshold {
+        if !triggered(io, frame, threshold)? {
             if list_open {
                 return_to_village(io)?;
             }
             io.step("Walls / storage below trigger");
             return Ok(());
         }
+        round.rejected_price = [None; 2];
+        round.busy = [false; 2];
         round.draining = true;
     }
     if round.pending.is_some() {
         settle(io, round)?
     }
     loop {
+        if round.busy == [true, true] {
+            return_to_village(io)?;
+            round.draining = false;
+            io.step("Walls / both currencies require a busy builder");
+            return Ok(());
+        }
         let mut f = open(io)?;
         // Search the visible entries first. Only search above the opening
         // position if we exhausted the lower pages and missed the section start.
         let mut down = true;
         let mut saw_start = false;
-        let mut bought = false;
+        let mut attempted = false;
         for _ in 0..128 {
             io.step("Walls / find eligible Wall entries");
             saw_start |= List::locate(&f)?.section(&f);
             if select_on_page(io, &f, round)? {
-                bought = true;
+                attempted = true;
                 break;
             }
             // Selection can recenter the village; re-acquire the panel before scrolling.
@@ -377,9 +491,13 @@ pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()>
             }
             return_to_village(io)?;
             round.draining = false;
-            io.step("Walls / no affordable eligible Wall in the Build list");
+            io.step(if round.busy.contains(&true) {
+                "Walls / all affordable offers require a busy builder"
+            } else {
+                "Walls / no affordable eligible Wall in the Build list"
+            });
             return Ok(());
         }
-        ensure!(bought, "could not verify the end of the Build list");
+        ensure!(attempted, "could not verify the end of the Build list");
     }
 }

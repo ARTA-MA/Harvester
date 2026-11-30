@@ -20,6 +20,7 @@ struct Replay {
     frames: Vec<Frame>,
     ocr: OcrEngine,
     after_confirm: Screen,
+    refused_once: Option<Resource>,
     pause_confirm: bool,
     reject_scroll: bool,
     wallet: [i64; 2],
@@ -48,6 +49,7 @@ impl Replay {
             frames,
             ocr: OcrEngine::new(Backend::Cpu)?,
             after_confirm: Paid,
+            refused_once: None,
             pause_confirm: false,
             reject_scroll: false,
             wallet: [28_037_917, 30_048_411],
@@ -99,18 +101,25 @@ impl HomeIo for Replay {
             }
             Confirm if x > 0.64 && x < 0.78 && y > 0.77 => {
                 self.confirms += 1;
-                if self.after_confirm == Paid {
+                let next = if self.refused_once == Some(self.selected) {
+                    self.refused_once = None;
+                    Blocked
+                } else {
+                    self.after_confirm
+                };
+                if next == Paid {
                     let balance = &mut self.wallet[self.selected as usize];
                     ensure!(*balance >= 8_000_000, "unaffordable replay purchase");
                     *balance -= 8_000_000;
                     self.purchases.push(self.selected);
                 }
                 if self.pause_confirm {
-                    self.screen = self.after_confirm;
+                    self.screen = next;
                     bail!("paused as Confirm was delivered")
                 }
-                self.after_confirm
+                next
             }
+            Blocked if (0.80..0.86).contains(&x) && (0.22..0.30).contains(&y) => WallRow,
             Paid | WallRow | First if x > 0.96 && y < 0.11 => Home,
             _ => bail!(
                 "unexpected input {:?} on replay screen {}",
@@ -222,9 +231,12 @@ fn captured_premium_builder_offer_is_rejected_and_not_counted() -> Result<()> {
     let mut io = Replay::new()?;
     let mut round = Round::default();
     io.after_confirm = Blocked;
-    let err = run(&mut io, 2, &mut round).unwrap_err();
-    assert!(err.to_string().contains("Goblin Builder"), "{err:#}");
-    assert_eq!(io.confirms, 1);
+    let before = io.wallet;
+    run(&mut io, 2, &mut round)?;
+    assert_eq!(io.confirms, 2);
+    assert_eq!(round.busy, [true, true]);
+    assert_eq!(io.wallet, before);
+    assert!(io.screen == Home);
     assert_eq!(round.completed(), 0);
     assert!(round.pending.is_none());
     Ok(())
@@ -293,9 +305,8 @@ fn starting_on_a_visible_wall_attempts_it_before_scrolling() -> Result<()> {
     io.reject_scroll = true;
     io.after_confirm = Blocked;
     let mut round = Round::default();
-    let err = run(&mut io, 1, &mut round).unwrap_err();
-    assert!(err.to_string().contains("Goblin Builder"), "{err:#}");
-    assert_eq!(io.confirms, 1);
+    run(&mut io, 1, &mut round)?;
+    assert_eq!(io.confirms, 2);
     assert_eq!(round.completed(), 0);
     Ok(())
 }
@@ -361,5 +372,59 @@ fn background_wall_row_reads_coin_and_unaffordable_price() -> Result<()> {
         }
     }
     assert_eq!(list.cost(&mut io, &frame, &rows[0])?, 8_000_000);
+    Ok(())
+}
+
+#[test]
+fn interrupted_refusal_switches_wallet_and_finishes_all_affordable_walls() -> Result<()> {
+    let mut io = Replay::new()?;
+    io.wallet = [16_000_000, 17_000_000];
+    io.refused_once = Some(Resource::Elixir);
+    io.pause_confirm = true;
+    let mut round = Round::default();
+    assert!(run(&mut io, 90, &mut round).is_err());
+    io.pause_confirm = false;
+    run(&mut io, 90, &mut round)?;
+    assert_eq!(io.purchases.first(), Some(&Resource::Gold));
+    assert_eq!(io.confirms, 5);
+    assert_eq!(round.completed(), 4);
+    assert_eq!(io.wallet, [0, 1_000_000]);
+    Ok(())
+}
+
+#[test]
+fn recorded_transparent_storage_bars_cross_the_configured_trigger() -> Result<()> {
+    let crop = Frame::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/walls/translucent-storage.png"),
+    )?;
+    let mut frame = Frame::solid(1920, 1080, [0; 3]);
+    for (y, row) in crop.bgr.chunks_exact(crop.width * 3).enumerate() {
+        let i = (y * 1920 + 1500) * 3;
+        frame.bgr[i..i + row.len()].copy_from_slice(row);
+    }
+    let fill = screen::storage_fill(&frame)?;
+    assert!(
+        (25..=29).contains(&fill[0]) && (26..=30).contains(&fill[1]),
+        "{fill:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn transparent_build_list_reads_recorded_wallet() -> Result<()> {
+    let crop = Frame::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/walls/build-list-balances.png"),
+    )?;
+    let mut frame = Frame::solid(1920, 1080, [0; 3]);
+    for (y, row) in crop.bgr.chunks_exact(crop.width * 3).enumerate() {
+        let i = (y * frame.width + 1020) * 3;
+        frame.bgr[i..i + row.len()].copy_from_slice(row);
+    }
+    let mut io = Replay::new()?;
+    assert_eq!(screen::balances(&mut io, &frame)?, [23_803_841, 1_878_956]);
+    let list = List::locate(&frame)?;
+    let rows = list.rows(&frame);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(list.cost(&mut io, &frame, &rows[0])?, 4_000_000);
     Ok(())
 }

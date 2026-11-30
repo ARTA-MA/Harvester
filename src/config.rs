@@ -74,6 +74,8 @@ pub struct Config {
     pub auto_attack: bool,
     #[serde(default)]
     pub attack_type: AttackType,
+    #[serde(default)]
+    pub attack_click_delay_ms: u32,
     pub auto_wall_upgrades: bool,
     pub wall_storage_percent: u8,
     pub stop_on_progress_base: bool,
@@ -98,6 +100,7 @@ impl Default for Config {
             require: "either".into(),
             auto_attack: false,
             attack_type: AttackType::default(),
+            attack_click_delay_ms: 0,
             auto_wall_upgrades: false,
             wall_storage_percent: 90,
             stop_on_progress_base: true,
@@ -115,6 +118,7 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub const MAX_ATTACK_DELAY_MS: u32 = 5000;
     pub fn needs_next(&self) -> bool {
         self.auto_attack || !self.auto_wall_upgrades
     }
@@ -149,6 +153,12 @@ impl Config {
         fs::write(path, serde_json::to_string_pretty(&self.as_json())?).context("Save config")
     }
     pub fn validate_runtime(&self) -> Result<()> {
+        if self.attack_click_delay_ms > Self::MAX_ATTACK_DELAY_MS {
+            bail!(
+                "Attack delay must be 0 to {} milliseconds",
+                Self::MAX_ATTACK_DELAY_MS
+            );
+        }
         if !(1..=100).contains(&self.wall_storage_percent) {
             bail!("Wall storage threshold must be between 1 and 100 percent");
         }
@@ -251,6 +261,7 @@ mod tests {
         assert!(!c.auto_attack && !c.auto_wall_upgrades && c.needs_next());
         assert_eq!(c.attack_type, AttackType::SingleEdge);
         assert_eq!(c.wall_storage_percent, 90);
+        assert_eq!(c.attack_click_delay_ms, 0);
         assert_eq!(c.panel_timeout, 20.0);
         c.panel_timeout = 4.5;
         assert_eq!(c.min_elixir, 1_500_000);
@@ -281,6 +292,7 @@ mod tests {
             assert_eq!(cfg.needs_calibration(), needs_next);
         }
         cfg.wall_storage_percent = 4;
+        cfg.attack_click_delay_ms = 250;
         cfg.attack_type = AttackType::AroundTheBase;
         cfg.save(&path)?;
         let saved = Config::load(&path)?;
@@ -288,6 +300,7 @@ mod tests {
         assert_eq!(saved.attack_type, AttackType::AroundTheBase);
         assert_eq!(saved.as_json()["attack_type"], "around_the_base");
         assert_eq!(saved.wall_storage_percent, 4);
+        assert_eq!(saved.attack_click_delay_ms, 250);
         cfg.wall_storage_percent = 0;
         assert!(cfg.validate_runtime().is_err());
         Ok(())

@@ -106,3 +106,23 @@ fn camera_registration_measures_both_pan_directions_and_rejects_blank_views() {
         .is_err()
     );
 }
+
+#[test]
+fn incomplete_sections_still_deploy_on_verified_sites_in_the_requested_half() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/home/attack");
+    for name in ["dark-upper-right", "background-scout"] {
+        let frame = Frame::load(&root.join(format!("{name}.png"))).unwrap();
+        let map = Perimeter::survey(&frame);
+        for (half, count) in [(Half::UpperRight, 12), (Half::LowerLeft, 11)] {
+            let points = map.points(&frame, half, count, false).unwrap();
+            assert_eq!(points.len(), count);
+            assert!(points.iter().all(|p| clear_of_hud(*p)));
+            assert!(
+                points
+                    .iter()
+                    .all(|p| map.sites.iter().flatten().any(|s| s.world == *p))
+            );
+            assert!(points.windows(2).any(|pair| pair[0] != pair[1]));
+        }
+    }
+}

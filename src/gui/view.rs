@@ -477,27 +477,34 @@ impl View {
         self.toggle(
             m,
             R::new(31., 311., W - 62., 38.),
-            "Pause on progress bases",
+            "Attack progress bases (ignore loot minimums)",
             m.cfg.stop_on_progress_base,
             Action::Progress,
         );
         self.field_row(
             m,
-            363.,
+            355.,
+            "Attack speed (click delay)",
+            format!("{} ms", m.cfg.attack_click_delay_ms),
+            Field::AttackDelay,
+        );
+        self.field_row(
+            m,
+            398.,
             "Maximum skips",
             format_number(m.cfg.max_skips),
             Field::Skips,
         );
         self.field_row(
             m,
-            415.,
+            441.,
             "Read stability timeout",
             format!("{} s", m.cfg.stable_timeout),
             Field::Timeout,
         );
         self.field_row(
             m,
-            467.,
+            484.,
             "Loot detection timeout",
             format!("{} s", m.cfg.panel_timeout),
             Field::PanelTimeout,
@@ -624,9 +631,16 @@ impl View {
             true,
             !m.busy() || m.calibrating(),
         );
-        for (i, line) in wrapped(&m.note, 54).into_iter().take(3).enumerate() {
+        self.field_row(
+            m,
+            469.,
+            "Delay between attack clicks",
+            format!("{} ms", m.cfg.attack_click_delay_ms),
+            Field::AttackDelay,
+        );
+        for (i, line) in wrapped(&m.note, 54).into_iter().take(2).enumerate() {
             self.text(
-                R::new(32., 478. + 19. * i as f32, W - 64., 21.),
+                R::new(32., 512. + 19. * i as f32, W - 64., 21.),
                 line,
                 12.5,
                 Align::Left,
@@ -803,4 +817,23 @@ pub fn render(m: &Dashboard) -> View {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harvester::config::Config;
+
+    #[test]
+    fn settings_exposes_and_saves_attack_delay_before_window_selection() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("config.json");
+        let mut model = Dashboard::new(Config::default(), file.clone());
+        let view = render(&model);
+        assert_eq!(view.hit(330., 373.), Some(Action::Edit(Field::AttackDelay)));
+        assert_eq!(view.hit(330., 329.), Some(Action::Progress));
+        model.apply_text(Field::AttackDelay, "250")?;
+        assert_eq!(Config::load(&file)?.attack_click_delay_ms, 250);
+        Ok(())
+    }
 }

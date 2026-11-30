@@ -622,21 +622,40 @@ pub fn prep(crop: &Frame, binarize: bool) -> Vec<f32> {
     tensor
 }
 
+mod wall_grid;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ProgressScores {
     pub cluster: f64,
     pub blobs: usize,
     pub group: usize,
+    pub aligned: usize,
+    pub wall_grid: Option<(usize, [usize; 2])>,
 }
 impl ProgressScores {
     pub fn hit(&self) -> bool {
-        self.group >= 5 && self.cluster >= 0.70
+        self.wall_grid.is_some() || self.collector_layout()
+    }
+    fn collector_layout(&self) -> bool {
+        self.aligned >= 5 && self.aligned * 5 >= self.group * 4 && self.cluster >= 0.75
+    }
+    pub fn consistent_with(&self, other: &Self) -> bool {
+        if let (Some((_, a)), Some((_, b))) = (self.wall_grid, other.wall_grid)
+            && (0..2).all(|i| a[i].abs_diff(b[i]) <= 65)
+        {
+            return true;
+        }
+        self.collector_layout()
+            && other.collector_layout()
+            && self.aligned.abs_diff(other.aligned) <= 1
     }
     pub fn reason(&self) -> String {
-        if self.hit() {
+        if self.wall_grid.is_some() {
+            "densely packed walls repeating in both directions".into()
+        } else if self.collector_layout() {
             format!(
-                "collectors grouped {:.2} ({} domes)",
-                self.cluster, self.group
+                "{} of {} similar domes in a repeating layout",
+                self.aligned, self.blobs
             )
         } else {
             format!(
@@ -661,36 +680,75 @@ pub fn progress_scores(frame: &Frame) -> ProgressScores {
             }
         }
     }
-    let pts: Vec<_> = components(&mask, 960, 540)
+    let domes: Vec<_> = components(&mask, 960, 540)
         .into_iter()
         .filter(|c| {
             (50..=1000).contains(&c.area)
-                && (0.6..=2.0).contains(&(c.width as f64 / c.height as f64))
+                && (0.65..=1.9).contains(&(c.width as f64 / c.height as f64))
+                && c.area * 100 >= c.width * c.height * 44
         })
-        .map(|c| c.center)
         .collect();
-    let blobs = pts.len();
-    if blobs < 2 {
-        return ProgressScores {
-            cluster: 0.,
-            blobs,
-            group: 0,
-        };
+    let mut best = ProgressScores {
+        cluster: 0.,
+        blobs: domes.len(),
+        group: 0,
+        aligned: 0,
+        wall_grid: None,
+    };
+    for center in &domes {
+        let nearby: Vec<_> = domes
+            .iter()
+            .filter(|b| {
+                let d = [
+                    b.center[0] - center.center[0],
+                    b.center[1] - center.center[1],
+                ];
+                let ratio = |a: usize, b: usize| a.min(b) as f64 / a.max(b) as f64;
+                d[0] * d[0] + d[1] * d[1] < 90. * 90.
+                    && ratio(center.area, b.area) >= 0.65
+                    && ratio(center.width, b.width) >= 0.72
+                    && ratio(center.height, b.height) >= 0.72
+            })
+            .collect();
+        let share = nearby.len() as f64 / domes.len() as f64;
+        let mut aligned = 0;
+        if nearby.len() >= 5 && share >= 0.75 {
+            for other in &nearby {
+                let dx = other.center[0] - center.center[0];
+                let dy = other.center[1] - center.center[1];
+                let spacing = dx.hypot(dy);
+                if !(center.width.max(center.height) as f64..=58.).contains(&spacing) {
+                    continue;
+                }
+                // A row or grid repeats one displacement across several distinct buildings.
+                let tolerance = (spacing * 0.13).clamp(1.8, 4.5);
+                let mut support = vec![false; nearby.len()];
+                let mut pairs = 0;
+                for (i, a) in nearby.iter().enumerate() {
+                    if let Some(j) = nearby.iter().position(|b| {
+                        (b.center[0] - a.center[0] - dx).hypot(b.center[1] - a.center[1] - dy)
+                            <= tolerance
+                    }) {
+                        support[i] = true;
+                        support[j] = true;
+                        pairs += 1;
+                    }
+                }
+                if pairs >= 3 {
+                    aligned = aligned.max(support.into_iter().filter(|&v| v).count());
+                }
+            }
+        }
+        if (aligned, nearby.len()) > (best.aligned, best.group) {
+            best.group = nearby.len();
+            best.cluster = share;
+            best.aligned = aligned;
+        }
     }
-    let group = pts
-        .iter()
-        .map(|a| {
-            pts.iter()
-                .filter(|b| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) < 90. * 90.)
-                .count()
-        })
-        .max()
-        .unwrap_or(0);
-    ProgressScores {
-        cluster: group as f64 / blobs as f64,
-        blobs,
-        group,
+    if !best.collector_layout() {
+        best.wall_grid = wall_grid::largest(&f);
     }
+    best
 }
 
 #[cfg(test)]
@@ -781,6 +839,41 @@ mod tests {
             assert_eq!(&row[19 * 3..20 * 3], &[expected; 3], "row {y}");
         }
     }
+    #[test]
+    fn nearby_magenta_buildings_without_a_repeated_layout_are_rejected() {
+        let mut f = Frame::solid(960, 540, [0; 3]);
+        for (cx, cy) in [
+            (300, 230),
+            (312, 251),
+            (340, 237),
+            (353, 261),
+            (329, 282),
+            (285, 267),
+        ] {
+            for y in cy..cy + 10 {
+                for x in cx..cx + 10 {
+                    let i = (y * f.width + x) * 3;
+                    f.bgr[i..i + 3].copy_from_slice(&[255, 0, 255]);
+                }
+            }
+        }
+        let score = progress_scores(&f);
+        assert!(score.group >= 5 && !score.hit(), "{score:?}");
+    }
+
+    #[test]
+    fn packed_wall_layouts_include_mixed_wall_levels_and_overlays() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/progress");
+        for i in 1..=3 {
+            let frame = Frame::load(&dir.join(format!("wall-grid-{i}.png"))).unwrap();
+            let score = progress_scores(&frame);
+            assert!(
+                score.wall_grid.is_some() && score.consistent_with(&score),
+                "layout {i}: {score:?}"
+            );
+        }
+    }
+
     #[test]
     fn positive_progress() {
         let mut f = Frame::solid(960, 540, [0; 3]);

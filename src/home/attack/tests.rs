@@ -41,18 +41,25 @@ fn load(name: &str) -> Frame {
 }
 
 #[test]
-fn a_partial_troop_burst_reposts_only_the_balance_without_pacing_taps() {
+fn troop_waves_reconcile_partial_bursts_and_verify_each_paced_drop() {
     struct Battle {
         frame: Frame,
         taps: Vec<Point>,
         reads: Vec<usize>,
+        paced: bool,
     }
     impl HomeIo for Battle {
+        fn deployment_batch(&self, requested: usize) -> usize {
+            if self.paced { 1 } else { requested }
+        }
         fn frame(&mut self) -> Result<Frame> {
             self.reads.push(self.taps.len());
             Ok(self.frame.clone())
         }
         fn number(&mut self, _: &Frame) -> Result<Option<i64>> {
+            if self.paced {
+                return Ok(Some(23 - self.taps.len() as i64));
+            }
             Ok(Some(match self.taps.len() {
                 0 => 23,
                 12 => 20, // The game accepted three of the first twelve.
@@ -92,18 +99,35 @@ fn a_partial_troop_burst_reposts_only_the_balance_without_pacing_taps() {
         frame: frame.clone(),
         taps: vec![],
         reads: vec![],
+        paced: false,
     };
     let card = troops::available(&mut io, &frame, &[]).unwrap().unwrap();
     let points: Vec<_> = (0..12).map(|i| [0.2 + f64::from(i) * 0.03, 0.4]).collect();
-    troops::deploy_wave(&mut io, &mut session, card, frame, 11, "test", |_, _| {
-        Ok(points.clone())
-    })
+    troops::deploy_wave(
+        &mut io,
+        &mut session,
+        card,
+        frame.clone(),
+        11,
+        "test",
+        |_, _| Ok(points.clone()),
+    )
     .unwrap();
     assert_eq!(&io.taps[..12], &points);
     assert_eq!(&io.taps[12..], &points[3..]);
     io.reads.dedup();
     assert_eq!(io.reads, [12, 21]);
     assert!(session.accepted && session.pending.is_none());
+    io.paced = true;
+    io.taps.clear();
+    io.reads.clear();
+    troops::deploy_wave(&mut io, &mut session, card, frame, 11, "paced", |_, _| {
+        Ok(points.clone())
+    })
+    .unwrap();
+    assert_eq!(io.taps, points);
+    io.reads.dedup();
+    assert_eq!(io.reads, (1..=12).collect::<Vec<_>>());
 }
 
 #[test]
