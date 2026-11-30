@@ -60,7 +60,11 @@ impl Slot {
             (0..24)
                 .filter(|&col| {
                     let [b, g, r] = pixel(col, row);
-                    r.max(g).max(b) < 96 && r.max(g).max(b) - r.min(g).min(b) < 32
+                    let high = r.max(g).max(b);
+                    // A thin dark rim can take on the cyan or violet card tint.
+                    high < 96
+                        && (high - r.min(g).min(b) < 32
+                            || (high < 80 && u16::from(r) + 2 * u16::from(g) + u16::from(b) < 200))
                 })
                 .count()
                 >= 17
@@ -227,10 +231,10 @@ fn totems(frame: &Frame) -> Vec<Slot> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
     Ready,
+    SelectionSent,
     PlacementSent,
     Deployed,
-    AbilitySent,
-    AbilityRetried,
+    AbilitySent(u8),
     Finished,
 }
 
@@ -336,6 +340,17 @@ pub(super) fn prepare(
                 }
             }
         }
+        let siege_slots: Vec<_> = units
+            .iter()
+            .filter(|unit| unit.kind == Kind::Siege)
+            .map(|unit| unit.slot)
+            .collect();
+        units.retain(|unit| {
+            unit.kind == Kind::Siege
+                || !siege_slots
+                    .iter()
+                    .any(|slot| (slot.center[0] - unit.slot.center[0]).abs() < slot.width * 0.5)
+        });
         session.support.units = Some(units);
     }
     Ok(())
@@ -352,21 +367,19 @@ pub(super) fn deploy_units(
         "No verified support deployment positions"
     );
     prepare(io, session, &frame)?;
-    for kind in [Kind::Hero, Kind::Siege] {
-        let units = session.support.units.as_mut().unwrap();
-        let count = units.len();
-        if !units
-            .iter()
-            .any(|u| u.kind == kind && u.stage != Stage::Finished)
-        {
-            continue;
-        }
-        io.step(match kind {
-            Kind::Hero => "Auto Attack / deploy all heroes",
-            Kind::Siege => "Auto Attack / deploy siege machine",
-        });
+    let units = session.support.units.as_mut().unwrap();
+    let count = units.len();
+    if units
+        .iter()
+        .any(|u| u.kind == Kind::Hero && u.stage != Stage::Finished)
+    {
+        io.step("Auto Attack / deploy all heroes");
         let mut placements = Vec::new();
-        for (i, u) in units.iter_mut().enumerate().filter(|(_, u)| u.kind == kind) {
+        for (i, u) in units
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, u)| u.kind == Kind::Hero)
+        {
             if u.stage == Stage::Ready && !u.placed(&frame) {
                 u.stage = Stage::PlacementSent;
                 placements.extend([u.slot.center, points[spread(i, count, points.len())]]);
@@ -377,7 +390,7 @@ pub(super) fn deploy_units(
         let Some(next) = observe_support(io, session, Duration::from_millis(125), |f| {
             units
                 .iter()
-                .filter(|u| u.kind == kind)
+                .filter(|u| u.kind == Kind::Hero)
                 .all(|u| !u.needs_placement() || u.placed(f))
         })?
         else {
@@ -386,7 +399,7 @@ pub(super) fn deploy_units(
         frame = next;
         for i in 0..count {
             let unit = session.support.units.as_ref().unwrap()[i];
-            if unit.kind != kind || !unit.needs_placement() || unit.placed(&frame) {
+            if unit.kind != Kind::Hero || !unit.needs_placement() || unit.placed(&frame) {
                 continue;
             }
             if !unit.slot.selected(&frame) {
@@ -404,7 +417,7 @@ pub(super) fn deploy_units(
                 }
                 ensure!(
                     unit.slot.selected(&frame),
-                    "{kind:?} card {} did not show selection or deployment",
+                    "Hero card {} did not show selection or deployment",
                     i + 1
                 );
             }
@@ -421,36 +434,89 @@ pub(super) fn deploy_units(
                 "Support card did not show a confirmed deployment"
             );
         }
-        if kind == Kind::Hero {
-            for u in session.support.units.as_mut().unwrap().iter_mut() {
-                if u.kind == Kind::Hero && u.needs_placement() {
-                    u.stage = Stage::Deployed;
-                }
+        for u in session.support.units.as_mut().unwrap().iter_mut() {
+            if u.kind == Kind::Hero && u.needs_placement() {
+                u.stage = Stage::Deployed;
             }
-            let Some(next) = activate_heroes(io, session, frame)? else {
+        }
+        return activate_heroes(io, session, points, frame);
+    }
+    deploy_siege(io, session, points, frame)
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum SiegeAction {
+    Select,
+    Place,
+    Observe,
+    Done,
+}
+
+impl Unit {
+    fn siege_action(self, frame: &Frame) -> SiegeAction {
+        if self.stage == Stage::Finished || self.placed(frame) {
+            return SiegeAction::Done;
+        }
+        match self.stage {
+            Stage::Ready | Stage::SelectionSent if self.slot.selected(frame) => SiegeAction::Place,
+            Stage::Ready => SiegeAction::Select,
+            _ => SiegeAction::Observe,
+        }
+    }
+}
+
+fn deploy_siege(
+    io: &mut impl HomeIo,
+    session: &mut AttackSession,
+    points: &[Point],
+    mut frame: Frame,
+) -> Result<Option<Frame>> {
+    let count = session.support.units.as_ref().unwrap().len();
+    for i in 0..count {
+        let unit = session.support.units.as_ref().unwrap()[i];
+        if unit.kind != Kind::Siege || unit.stage == Stage::Finished {
+            continue;
+        }
+        io.step("Auto Attack / deploy siege machine");
+        let mut since = Instant::now();
+        loop {
+            let unit = session.support.units.as_ref().unwrap()[i];
+            match unit.siege_action(&frame) {
+                SiegeAction::Done => break,
+                SiegeAction::Select => {
+                    // A second card tap after deployment releases the Clan Castle troops.
+                    // Retain the selection attempt even if input is interrupted.
+                    session.support.units.as_mut().unwrap()[i].stage = Stage::SelectionSent;
+                    io.tap(unit.slot.center)?;
+                    since = Instant::now();
+                }
+                SiegeAction::Place => {
+                    session.support.units.as_mut().unwrap()[i].stage = Stage::PlacementSent;
+                    io.tap(points[spread(i, count, points.len())])?;
+                    since = Instant::now();
+                }
+                SiegeAction::Observe if since.elapsed() >= Duration::from_millis(1500) => {
+                    io.progress(
+                        "Siege selection or placement unconfirmed; continuing battle".into(),
+                    );
+                    break;
+                }
+                SiegeAction::Observe => io.wait(Duration::from_millis(50))?,
+            }
+            let Some(next) = battle_frame(io, session)? else {
                 return Ok(None);
             };
             frame = next;
         }
-        for u in session
-            .support
-            .units
-            .as_mut()
-            .unwrap()
-            .iter_mut()
-            .filter(|u| u.kind == kind)
-        {
-            u.stage = Stage::Finished;
-        }
+        session.support.units.as_mut().unwrap()[i].stage = Stage::Finished;
     }
     Ok(Some(frame))
 }
 
 #[derive(Clone, Copy)]
 struct AbilityWatch {
-    faded: u8,
+    faded_since: Option<Instant>,
     ready: u8,
-    saw_fade: bool,
     since: Instant,
 }
 
@@ -465,41 +531,37 @@ enum AbilityAction {
 impl AbilityWatch {
     fn new() -> Self {
         Self {
-            faded: 0,
+            faded_since: None,
             ready: 0,
-            saw_fade: false,
             since: Instant::now(),
         }
     }
-
     fn observe(&mut self, stage: Stage, faded: bool, healthy: bool, now: Instant) -> AbilityAction {
-        self.saw_fade |= faded;
-        self.faded = if faded {
-            self.faded.saturating_add(1)
+        // A placement flash or a stale capture can briefly grey a ready card.
+        if faded {
+            let since = self.faded_since.get_or_insert(now);
+            if now.duration_since(*since) >= Duration::from_millis(220) {
+                return AbilityAction::Spent;
+            }
         } else {
-            0
-        };
+            self.faded_since = None;
+        }
         self.ready = if !faded && healthy {
             self.ready.saturating_add(1)
         } else {
             0
         };
         let elapsed = now.saturating_duration_since(self.since);
-        if self.faded >= 2 {
-            return AbilityAction::Spent;
-        }
-        if self.ready >= 2 {
-            if stage == Stage::Deployed {
-                return AbilityAction::Tap(Stage::AbilitySent);
-            }
-            if stage == Stage::AbilitySent
-                && elapsed >= Duration::from_millis(1400)
-                && !self.saw_fade
+        match stage {
+            Stage::Deployed if self.ready > 0 => return AbilityAction::Tap(Stage::AbilitySent(1)),
+            Stage::AbilitySent(n)
+                if n < 3 && self.ready >= 2 && elapsed >= Duration::from_millis(650) =>
             {
-                return AbilityAction::Tap(Stage::AbilityRetried);
+                return AbilityAction::Tap(Stage::AbilitySent(n + 1));
             }
+            _ => {}
         }
-        if elapsed >= Duration::from_millis(3500) {
+        if elapsed >= Duration::from_millis(3000) {
             AbilityAction::Unverified
         } else {
             AbilityAction::Watch
@@ -512,10 +574,12 @@ impl AbilityWatch {
 fn activate_heroes(
     io: &mut impl HomeIo,
     session: &mut AttackSession,
+    points: &[Point],
     mut frame: Frame,
 ) -> Result<Option<Frame>> {
     io.step("Auto Attack / activate deployed heroes");
     let mut watches = vec![AbilityWatch::new(); session.support.units.as_ref().unwrap().len()];
+    let mut siege_pending = true;
     loop {
         let mut waiting = false;
         for (i, watch) in watches.iter_mut().enumerate() {
@@ -541,7 +605,7 @@ fn activate_heroes(
                 }
                 AbilityAction::Tap(stage) => {
                     session.support.units.as_mut().unwrap()[i].stage = stage;
-                    io.tap(unit.slot.center)?;
+                    io.tap_ability(unit.slot.center)?;
                     watch.ready = 0;
                     watch.since = Instant::now();
                     let Some(observed) = battle_frame(io, session)? else {
@@ -552,6 +616,15 @@ fn activate_heroes(
                 }
                 AbilityAction::Watch => waiting = true,
             }
+        }
+        // Start siege after the first hero activation pass, before waiting on any
+        // animation or retry. Its own selection and placement remain indivisible.
+        if siege_pending {
+            let Some(next) = deploy_siege(io, session, points, frame)? else {
+                return Ok(None);
+            };
+            frame = next;
+            siege_pending = false;
         }
         if !waiting {
             return Ok(Some(frame));
@@ -736,39 +809,42 @@ mod tests {
     fn ability_retries_only_a_still_ready_hero_and_times_out_individually() {
         let mut watch = AbilityWatch::new();
         let now = watch.since;
+        let at = |ms| now + Duration::from_millis(ms);
         assert_eq!(
             watch.observe(Stage::Deployed, false, true, now),
+            AbilityAction::Tap(Stage::AbilitySent(1))
+        );
+        assert_eq!(
+            watch.observe(Stage::AbilitySent(1), true, true, at(100)),
             AbilityAction::Watch
         );
         assert_eq!(
-            watch.observe(Stage::Deployed, false, true, now),
-            AbilityAction::Tap(Stage::AbilitySent)
-        );
-        let later = now + Duration::from_millis(1500);
-        assert_eq!(
-            watch.observe(Stage::AbilitySent, false, true, later),
-            AbilityAction::Tap(Stage::AbilityRetried)
-        );
-        assert_eq!(
-            watch.observe(
-                Stage::AbilityRetried,
-                false,
-                true,
-                later + Duration::from_secs(4)
-            ),
-            AbilityAction::Unverified
-        );
-        let mut animated = AbilityWatch::new();
-        animated.observe(Stage::AbilitySent, true, true, now);
-        animated.observe(Stage::AbilitySent, false, true, later);
-        assert_eq!(
-            animated.observe(Stage::AbilitySent, false, true, later),
+            watch.observe(Stage::AbilitySent(1), false, true, at(400)),
             AbilityAction::Watch
         );
-        animated.observe(Stage::AbilitySent, true, false, later);
         assert_eq!(
-            animated.observe(Stage::AbilitySent, true, false, later),
+            watch.observe(Stage::AbilitySent(1), false, true, at(800)),
+            AbilityAction::Tap(Stage::AbilitySent(2))
+        );
+        assert_eq!(
+            watch.observe(Stage::AbilitySent(2), false, true, at(1600)),
+            AbilityAction::Tap(Stage::AbilitySent(3))
+        );
+        assert_eq!(
+            watch.observe(Stage::AbilitySent(3), true, true, at(1700)),
+            AbilityAction::Watch
+        );
+        assert_eq!(
+            watch.observe(Stage::AbilitySent(3), true, true, at(1750)),
+            AbilityAction::Watch
+        );
+        assert_eq!(
+            watch.observe(Stage::AbilitySent(3), true, true, at(2000)),
             AbilityAction::Spent
+        );
+        assert_eq!(
+            AbilityWatch::new().observe(Stage::AbilitySent(3), false, true, at(4000)),
+            AbilityAction::Unverified
         );
     }
 
@@ -817,6 +893,172 @@ mod tests {
         assert_eq!(deployed, [true, true, false, false]);
         assert!(heroes[0].faded(&battle) && heroes[1].faded(&battle));
         assert!(!heroes[2].faded(&battle) && !heroes[3].faded(&battle));
+    }
+
+    #[test]
+    fn recorded_warden_remains_ready_after_the_other_three_abilities_and_siege() {
+        let scout = frame("warden-scout", 1920, 410, 852);
+        let heroes = unit_slots(&scout, Kind::Hero);
+        let siege = unit_slots(&scout, Kind::Siege)[0];
+        assert_eq!(heroes.len(), 4);
+        for (name, deployed) in [("warden-ready", false), ("warden-siege", true)] {
+            let observed = frame(name, 1920, 410, 852);
+            assert_eq!(siege.health(&observed), deployed);
+            assert!(heroes.iter().all(|hero| hero.health(&observed)));
+            assert_eq!(
+                heroes
+                    .iter()
+                    .map(|hero| hero.faded(&observed))
+                    .collect::<Vec<_>>(),
+                [true, false, true, true]
+            );
+        }
+    }
+
+    #[test]
+    fn siege_deploys_before_retrying_a_still_ready_warden() -> Result<()> {
+        use crate::home::attack::{fixture_crop, opponent::Opponent};
+        #[derive(Debug, PartialEq)]
+        enum Input {
+            Ability,
+            SelectSiege,
+            PlaceSiege,
+        }
+        struct Replay {
+            view: Frame,
+            deployed: Frame,
+            warden: Slot,
+            siege: Slot,
+            inputs: Vec<Input>,
+        }
+        impl HomeIo for Replay {
+            fn frame(&mut self) -> Result<Frame> {
+                Ok(self.view.clone())
+            }
+            fn tap_ability(&mut self, p: Point) -> Result<()> {
+                assert_eq!(p, self.warden.center);
+                if self.inputs.contains(&Input::Ability) {
+                    // Model the game accepting the retry by fading the portrait.
+                    let [x, y] = self.warden.center;
+                    let (cx, cy) = ((x * 1920.) as usize, (y * 1080.) as usize);
+                    for row in cy - 43..cy + 43 {
+                        for col in cx - 42..cx + 42 {
+                            let at = (row * 1920 + col) * 3;
+                            let shade = self.view.bgr[at + 1];
+                            self.view.bgr[at..at + 3].fill(shade);
+                        }
+                    }
+                }
+                self.inputs.push(Input::Ability);
+                Ok(())
+            }
+            fn tap(&mut self, p: Point) -> Result<()> {
+                if p == self.siege.center {
+                    self.inputs.push(Input::SelectSiege);
+                    // Paint the selected card's white rim as in the game.
+                    let [x, y] = self.siege.at(0., -0.5);
+                    let (cx, cy) = ((x * 1920.) as usize, (y * 1080.) as usize);
+                    for row in cy - 2..cy + 2 {
+                        self.view.bgr[(row * 1920 + cx - 43) * 3..(row * 1920 + cx + 43) * 3]
+                            .fill(255);
+                    }
+                } else {
+                    assert_eq!(p, [0.3, 0.5]);
+                    self.inputs.push(Input::PlaceSiege);
+                    self.view = self.deployed.clone();
+                }
+                Ok(())
+            }
+            fn wait(&mut self, d: Duration) -> Result<()> {
+                std::thread::sleep(d);
+                Ok(())
+            }
+            fn number(&mut self, _: &Frame) -> Result<Option<i64>> {
+                unreachable!()
+            }
+            fn drag(&mut self, _: Point, _: Point, _: Duration) -> Result<()> {
+                unreachable!()
+            }
+            fn zoom(&mut self, _: Point, _: i16) -> Result<()> {
+                unreachable!()
+            }
+            fn step(&mut self, _: &'static str) {}
+        }
+        let scout = frame("warden-scout", 1920, 410, 852);
+        let warden = unit_slots(&scout, Kind::Hero)[1];
+        let siege = unit_slots(&scout, Kind::Siege)[0];
+        let battle = |name: &str| -> Result<Frame> {
+            let mut f = frame(name, 1920, 410, 852);
+            let hud = Frame::load(
+                &Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/home/attack/battle-hud.png"),
+            )?;
+            for overlay in [fixture_crop("opponent", 0, 0), hud] {
+                for (dst, src) in f.bgr.iter_mut().zip(overlay.bgr) {
+                    *dst = (*dst).max(src);
+                }
+            }
+            Ok(f)
+        };
+        let view = battle("warden-ready")?;
+        let mut session = AttackSession {
+            accepted: true,
+            opponent: Some(Opponent::read(&view)?),
+            ..Default::default()
+        };
+        session.support.units = Some(vec![
+            Unit {
+                slot: warden,
+                kind: Kind::Hero,
+                stage: Stage::Deployed,
+            },
+            Unit {
+                slot: siege,
+                kind: Kind::Siege,
+                stage: Stage::Ready,
+            },
+        ]);
+        let mut io = Replay {
+            view: view.clone(),
+            deployed: battle("warden-siege")?,
+            warden,
+            siege,
+            inputs: vec![],
+        };
+        assert!(activate_heroes(&mut io, &mut session, &[[0.3, 0.5]], view)?.is_some());
+        assert_eq!(
+            io.inputs,
+            [
+                Input::Ability,
+                Input::SelectSiege,
+                Input::PlaceSiege,
+                Input::Ability
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn siege_uses_one_card_tap_across_delayed_frames_and_resume() {
+        let initial = frame("before-probe", 1909, 430, 875);
+        let selected = frame("siege-selected", 1909, 430, 875);
+        let deployed = frame("siege-deployed", 1909, 430, 875);
+        let slot = unit_slots(&initial, Kind::Siege)[0];
+        let mut unit = Unit {
+            slot,
+            kind: Kind::Siege,
+            stage: Stage::Ready,
+        };
+        assert_eq!(unit.siege_action(&initial), SiegeAction::Select);
+        assert_eq!(unit.siege_action(&selected), SiegeAction::Place);
+        unit.stage = Stage::SelectionSent;
+        assert_eq!(unit.siege_action(&initial), SiegeAction::Observe);
+        assert_eq!(unit.siege_action(&selected), SiegeAction::Place);
+        unit.stage = Stage::PlacementSent;
+        for old in [&initial, &selected] {
+            assert_eq!(unit.siege_action(old), SiegeAction::Observe);
+        }
+        assert_eq!(unit.siege_action(&deployed), SiegeAction::Done);
     }
 
     #[test]

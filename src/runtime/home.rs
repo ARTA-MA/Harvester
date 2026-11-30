@@ -67,6 +67,20 @@ impl NativeHome<'_, '_> {
         Ok(())
     }
 
+    fn prepare_tap(&mut self, point: [f64; 2]) -> Result<bool> {
+        if !self.attack_delay.is_zero()
+            && let Some(last) = self.last_press
+        {
+            self.wait(self.attack_delay.saturating_sub(last.elapsed()))?;
+            // Battle results can appear while a paced sequence is waiting.
+            if !attack::deployment_tap_visible(&self.frame()?, point) {
+                return Ok(false);
+            }
+        }
+        self.yield_to_pointer()?;
+        Ok(true)
+    }
+
     fn send(&mut self, gesture: WindowGesture, start: [i32; 2]) -> Result<()> {
         self.active()?;
         let size = self.size.context("Missing game capture dimensions")?;
@@ -107,16 +121,9 @@ impl HomeIo for NativeHome<'_, '_> {
         Ok(frame)
     }
     fn tap(&mut self, point: [f64; 2]) -> Result<()> {
-        if !self.attack_delay.is_zero()
-            && let Some(last) = self.last_press
-        {
-            self.wait(self.attack_delay.saturating_sub(last.elapsed()))?;
-            // Battle results can appear while a paced sequence is waiting.
-            if !attack::deployment_tap_visible(&self.frame()?, point) {
-                return Ok(());
-            }
+        if !self.prepare_tap(point)? {
+            return Ok(());
         }
-        self.yield_to_pointer()?;
         let at = self.point(point)?;
         let size = self.size.context("Missing game capture dimensions")?;
         if !platform::touch_frame(self.io.target.game, size, &[at], || {
@@ -124,6 +131,22 @@ impl HomeIo for NativeHome<'_, '_> {
         })? {
             self.send(WindowGesture::Tap(at), at)?;
         }
+        self.last_press = Some(Instant::now());
+        Ok(())
+    }
+    fn tap_ability(&mut self, point: [f64; 2]) -> Result<()> {
+        if !self.prepare_tap(point)? {
+            return Ok(());
+        }
+        let size = self.size.context("Missing game capture dimensions")?;
+        let at = self.point(point)?;
+        let game = self.io.target.game;
+        let target = platform::gesture_target(game, size, at)?;
+        let anchor = platform::frame_anchor(game, size, at)?;
+        ensure!(
+            platform::dispatch_held_tap(game, target, anchor, || self.io.control.is_active())?,
+            "Hero ability input was interrupted"
+        );
         self.last_press = Some(Instant::now());
         Ok(())
     }
@@ -203,6 +226,38 @@ impl HomeIo for NativeHome<'_, '_> {
     fn number(&mut self, crop: &Frame) -> Result<Option<i64>> {
         self.active()?;
         self.io.ocr.read_verified_number(crop)
+    }
+    fn record_result(&mut self) -> Result<()> {
+        // Return Home can appear while the rewards are still counting up.
+        self.wait(Duration::from_millis(1000))?;
+        let began = Instant::now();
+        let mut previous = None;
+        loop {
+            let frame = self.frame()?;
+            let reading = attack::rewards::read(&frame, |crop| self.number(crop))?;
+            if let Some(reward) = reading
+                && previous == reading
+            {
+                self.active()?;
+                let amounts = reward.total();
+                let totals = self.io.stats.record_battle(Some(amounts))?;
+                (self.report)(RuntimeEvent::Statistics(totals));
+                self.progress(format!(
+                    "Battle rewards saved · {} gold · {} elixir · {} dark elixir",
+                    amounts[0], amounts[1], amounts[2]
+                ));
+                return Ok(());
+            }
+            previous = reading;
+            if began.elapsed() >= Duration::from_secs(6) {
+                self.active()?;
+                let totals = self.io.stats.record_battle(None)?;
+                (self.report)(RuntimeEvent::Statistics(totals));
+                self.progress("Attack counted. Reward amounts were unreadable.".into());
+                return Ok(());
+            }
+            self.wait(Duration::from_millis(250))?;
+        }
     }
     fn step(&mut self, description: &'static str) {
         *self.step = description;

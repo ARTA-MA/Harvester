@@ -180,7 +180,7 @@ public static class HarvesterGuiSmoke
             Color primary = active.GetPixel((int)(45 * scale), (int)(418 * scale));
             Color stop = active.GetPixel((int)(314 * scale), (int)(418 * scale));
             Require(primary.G > primary.R + 50 && stop.G < stop.R + 50,
-                    "Walls-only Start did not expose the session's Pause and Stop controls without a Next calibration");
+                    "Walls-only Start did not expose the session's Pause and Stop controls");
         }
         Click(window, 343, 416);
     }
@@ -381,13 +381,17 @@ public static class HarvesterGuiSmoke
                     string config = File.ReadAllText(Environment.GetEnvironmentVariable("COC_CONFIG_PATH"));
                     Require(config.Contains("\"" + gameTitle + "\""), "First-run picker did not save the selected game");
                     Thread.Sleep(300);
-                    using (var attack = Capture(window, Path.Combine(output, "attack.png")))
+                    using (var home = Capture(window, Path.Combine(output, "selected-home.png")))
                     {
-                        Require(ChangedSamples(initial, attack) > 120, "Choosing the game did not open Attack");
+                        Require(ChangedSamples(initial, home) > 120, "Choosing the game did not open Home");
+                        SwitchTabByKeyboard(window, 1);
+                        Thread.Sleep(300);
+                        using (var shortcut = Capture(window, Path.Combine(output, "home-shortcut.png")))
+                            Require(ChangedSamples(home, shortcut) < 100, "First-run picker did not navigate to Home");
                         SwitchTabByKeyboard(window, 3);
                         Thread.Sleep(300);
-                        using (var explicitAttack = Capture(window, Path.Combine(output, "attack-shortcut.png")))
-                            Require(ChangedSamples(attack, explicitAttack) < 100, "The setup guide did not navigate to the Attack tab");
+                        using (var stats = Capture(window, Path.Combine(output, "statistics.png")))
+                            Require(ChangedSamples(home, stats) > 120, "Statistics shortcut did not open the statistics panel");
                     }
                     SwitchTabByKeyboard(window, 2);
                     Thread.Sleep(300);

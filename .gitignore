@@ -2,6 +2,9 @@
 /dist/
 /verification/
 /config.json
+/statistics.json
+/statistics.lock
+/statistics.tmp
 /.env
 /.env.*
 /.vs/

@@ -31,7 +31,7 @@ pub enum Align {
 pub enum Icon {
     Home,
     Gear,
-    Target,
+    Statistics,
     Log,
     Down,
     Close,
@@ -394,13 +394,10 @@ impl Canvas {
                 line(&points);
                 ring(8.5, 8.5, 7.);
             }
-            Icon::Target => {
-                ring(4., 4., 16.);
-                ring(9.5, 9.5, 5.);
-                line(&[(12., 1.), (12., 6.)]);
-                line(&[(12., 18.), (12., 23.)]);
-                line(&[(1., 12.), (6., 12.)]);
-                line(&[(18., 12.), (23., 12.)]);
+            Icon::Statistics => {
+                for (x, y) in [(6., 13.), (12., 8.), (18., 3.)] {
+                    line(&[(x, 19.), (x, y)]);
+                }
             }
             Icon::Log => {
                 self.rect(

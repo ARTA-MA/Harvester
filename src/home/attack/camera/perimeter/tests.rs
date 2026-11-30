@@ -126,3 +126,91 @@ fn incomplete_sections_still_deploy_on_verified_sites_in_the_requested_half() {
         }
     }
 }
+
+#[test]
+fn lower_view_of_separated_buildings_requires_a_pan_before_upper_drops() {
+    let load = |name: &str| {
+        Frame::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/home/attack/split-progress-{name}.png"
+        )))
+        .unwrap()
+        .normalize()
+    };
+    let first = load("start");
+    let lower = load("lower");
+    let mut map = Perimeter::survey(&first);
+    map.receive(&lower).unwrap();
+    let corner = map.corner_on_screen(map.offset, Half::UpperRight).unwrap();
+    assert!(corner[1] < 0., "upper corner {corner:?}");
+    assert!(map.half_visible(&lower, Half::UpperRight).is_err());
+    map.half_visible(&lower, Half::LowerLeft).unwrap();
+    let drag = map.pan_delta(Half::UpperRight);
+    assert!(
+        drag[1] > 0.15 && drag[0].abs() < 0.05,
+        "camera drag {drag:?}"
+    );
+    // Replay a camera that obeys the requested drag. Only pixels available in
+    // the recorded starting view are revealed; the battle controls stay fixed.
+    struct Camera {
+        source: Frame,
+        view: Frame,
+        offset: Point,
+        drags: Vec<Point>,
+    }
+    impl HomeIo for Camera {
+        fn frame(&mut self) -> Result<Frame> {
+            Ok(self.view.clone())
+        }
+        fn drag(&mut self, from: Point, to: Point, _: Duration) -> Result<()> {
+            let d = [to[0] - from[0], to[1] - from[1]];
+            self.drags.push(d);
+            self.offset = [self.offset[0] + d[0], self.offset[1] + d[1]];
+            let (w, h) = (self.source.width, self.source.height);
+            let (dx, dy) = (
+                (self.offset[0] * w as f64).round() as isize,
+                (self.offset[1] * h as f64).round() as isize,
+            );
+            let mut shifted = Frame::solid(w, h, [0; 3]);
+            for y in 0..h {
+                let src_y = y as isize - dy;
+                if (0..h as isize).contains(&src_y) {
+                    let left = dx.max(0) as usize;
+                    let right = (w as isize + dx).min(w as isize) as usize;
+                    let start = (src_y as usize * w + (left as isize - dx) as usize) * 3;
+                    shifted.bgr[(y * w + left) * 3..(y * w + right) * 3]
+                        .copy_from_slice(&self.source.bgr[start..start + (right - left) * 3]);
+                }
+                if y > h * 72 / 100 {
+                    let range = (y * w) * 3..(y * w + w / 5) * 3;
+                    shifted.bgr[range.clone()].copy_from_slice(&self.view.bgr[range]);
+                }
+            }
+            self.view = shifted;
+            Ok(())
+        }
+        fn wait(&mut self, _: Duration) -> Result<()> {
+            Ok(())
+        }
+        fn tap(&mut self, _: Point) -> Result<()> {
+            unreachable!()
+        }
+        fn zoom(&mut self, _: Point, _: i16) -> Result<()> {
+            unreachable!()
+        }
+        fn number(&mut self, _: &Frame) -> Result<Option<i64>> {
+            unreachable!()
+        }
+        fn step(&mut self, _: &'static str) {}
+    }
+    let mut camera = Camera {
+        source: first,
+        view: lower.clone(),
+        offset: map.offset,
+        drags: vec![],
+    };
+    let upper = map.position(&mut camera, Half::UpperRight, lower).unwrap();
+    assert!(camera.drags.iter().any(|d| d[1] > 0.1));
+    let upper_drops = map.points(&upper, Half::UpperRight, 12, false).unwrap();
+    assert_eq!(upper_drops.len(), 12);
+    assert!(upper_drops.iter().all(|p| clear_of_hud(*p)));
+}

@@ -10,3 +10,4 @@ pub use paths::package_root;
 pub mod platform;
 #[cfg(windows)]
 pub mod runtime;
+pub mod statistics;

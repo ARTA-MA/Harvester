@@ -266,3 +266,48 @@ fn resumes_on_actual_battle_results_and_verifies_village_after_return() {
     let [x, y] = replay.taps[0];
     assert!((830.0..1092.0).contains(&(x * 1920.)) && (866.0..999.0).contains(&(y * 1080.)));
 }
+
+#[test]
+fn returning_twice_records_one_battle_even_if_the_first_tap_is_interrupted() {
+    struct Results {
+        recorded: usize,
+        taps: usize,
+    }
+    impl HomeIo for Results {
+        fn record_result(&mut self) -> Result<()> {
+            self.recorded += 1;
+            Ok(())
+        }
+        fn tap(&mut self, _: Point) -> Result<()> {
+            self.taps += 1;
+            if self.taps == 1 {
+                bail!("interrupted")
+            };
+            Ok(())
+        }
+        fn frame(&mut self) -> Result<Frame> {
+            Ok(load("home"))
+        }
+        fn drag(&mut self, _: Point, _: Point, _: Duration) -> Result<()> {
+            unreachable!()
+        }
+        fn zoom(&mut self, _: Point, _: i16) -> Result<()> {
+            unreachable!()
+        }
+        fn wait(&mut self, _: Duration) -> Result<()> {
+            Ok(())
+        }
+        fn number(&mut self, _: &Frame) -> Result<Option<i64>> {
+            unreachable!()
+        }
+        fn step(&mut self, _: &'static str) {}
+    }
+    let mut io = Results {
+        recorded: 0,
+        taps: 0,
+    };
+    let mut session = AttackSession::default();
+    assert!(return_to_village(&mut io, &mut session, [0.5, 0.85]).is_err());
+    return_to_village(&mut io, &mut session, [0.5, 0.85]).unwrap();
+    assert_eq!(io.recorded, 1);
+}

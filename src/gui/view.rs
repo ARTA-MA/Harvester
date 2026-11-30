@@ -217,7 +217,7 @@ impl View {
         for (tab, icon) in [
             (Tab::Home, Icon::Home),
             (Tab::Settings, Icon::Gear),
-            (Tab::Attack, Icon::Target),
+            (Tab::Statistics, Icon::Statistics),
             (Tab::Activity, Icon::Log),
         ] {
             let active = m.tab == tab;
@@ -275,8 +275,6 @@ impl View {
                 "Choose your game window in Settings first.",
                 "CHOOSE GAME WINDOW",
             )
-        } else if m.cfg.needs_calibration() {
-            ("Calibrate the game's Next button in Attack.", "OPEN ATTACK")
         } else if m.cfg.auto_attack || m.cfg.auto_wall_upgrades {
             ("Start with Home Village open in the game.", "START")
         } else {
@@ -430,21 +428,12 @@ impl View {
             if m.game.is_none() {
                 "Open the game, then choose its window above."
             } else {
-                "Changing windows clears the saved Next position."
+                "Next is detected automatically in the selected window."
             },
             12.5,
             Align::Left,
             if m.game.is_none() { CYAN } else { MUTED },
         );
-        if m.game.is_none() {
-            self.text(
-                R::new(32., 193., W - 64., 20.),
-                "Loot searches and Auto Attack use Next calibration.",
-                12.5,
-                Align::Left,
-                MUTED,
-            );
-        }
         self.button(
             m,
             R::new(31., 264., W - 62., 32.),
@@ -521,130 +510,74 @@ impl View {
             CYAN,
         );
     }
-    fn calibration(&mut self, m: &Dashboard) {
-        if m.game.is_none() {
+    fn statistics(&mut self, m: &Dashboard) {
+        self.text(
+            R::new(34., 149., W - 68., 30.),
+            "Lifetime statistics",
+            22.,
+            Align::Left,
+            TEXT,
+        );
+        self.text(
+            R::new(34., 183., W - 68., 22.),
+            "Home Village",
+            13.,
+            Align::Left,
+            MUTED,
+        );
+        if let Some(message) = &m.stats_error {
+            for (i, line) in wrapped(message, 50).into_iter().enumerate() {
+                self.text(
+                    R::new(34., 230. + i as f32 * 22., W - 68., 22.),
+                    line,
+                    13.,
+                    Align::Left,
+                    MUTED,
+                );
+            }
+            return;
+        }
+        let s = m.statistics;
+        if s.unreadable_attacks > 0 {
             self.text(
-                R::new(32., 145., W - 64., 25.),
-                "NEXT BUTTON",
-                12.5,
-                Align::Left,
-                CYAN,
-            );
-            self.text(
-                R::new(32., 186., W - 64., 28.),
-                "Choose the game window first.",
-                15.,
-                Align::Left,
-                TEXT,
-            );
-            self.text(
-                R::new(32., 220., W - 64., 24.),
-                "Select it in Settings, then return here to calibrate.",
-                13.,
+                R::new(34., 530., W - 68., 23.),
+                format!("Attacks with unreadable loot: {}", s.unreadable_attacks),
+                12.,
                 Align::Left,
                 MUTED,
             );
-            self.button(
-                m,
-                R::new(30., 268., W - 60., 40.),
-                "OPEN SETTINGS",
-                Action::Tab(Tab::Settings),
-                true,
-                true,
-            );
-            return;
         }
-        self.text(
-            R::new(32., 137., W - 64., 27.),
-            "NEXT BUTTON",
-            12.5,
-            Align::Left,
-            CYAN,
-        );
-        self.text(
-            R::new(32., 171., W - 64., 26.),
-            &m.cfg.window_title,
-            15.,
-            Align::Left,
-            TEXT,
-        );
-        self.text(
-            R::new(32., 205., W - 64., 23.),
-            "In the game, open Attack and find a multiplayer base.",
-            13.,
-            Align::Left,
-            MUTED,
-        );
-        self.text(
-            R::new(32., 229., W - 64., 23.),
-            "Choose Calibrate Next below, then click the center of Next.",
-            13.,
-            Align::Left,
-            MUTED,
-        );
-        self.text(
-            R::new(32., 253., W - 64., 23.),
-            "That click also skips the current base.",
-            13.,
-            Align::Left,
-            MUTED,
-        );
-        self.fill(R::new(30., 300., W - 60., 93.), 9., INSET);
-        self.icon(Icon::Target, R::new(46., 328., 32., 32.), CYAN);
-        self.text(
-            R::new(97., 311., W - 146., 29.),
-            if m.cfg.regions.next.is_some() || m.cfg.regions.next_client.is_some() {
-                "Saved calibration"
-            } else {
-                "Calibration needed"
-            },
-            14.,
-            Align::Left,
-            TEXT,
-        );
-        let pos = if let Some(a) = m.cfg.regions.next_client {
-            format!(
-                "Client {}, {}   ·   {} × {}",
-                a.point[0], a.point[1], a.size[0], a.size[1]
-            )
-        } else if let Some(p) = m.cfg.regions.next {
-            format!("Screen {}, {}   ·   legacy", p[0], p[1])
+        let minutes = s.active_ms / 60000;
+        let time = if minutes == 0 {
+            format!("{}s", s.active_ms / 1000)
+        } else if minutes < 60 {
+            format!("{minutes}m")
         } else {
-            "No Next button point saved".into()
+            format!("{}h {:02}m", minutes / 60, minutes % 60)
         };
-        self.text(
-            R::new(97., 343., W - 145., 29.),
-            pos,
-            13.,
-            Align::Left,
-            MUTED,
-        );
-        self.button(
-            m,
-            R::new(30., 418., W - 60., 40.),
-            if m.calibrating() {
-                "CANCEL CALIBRATION"
-            } else {
-                "CALIBRATE NEXT"
-            },
-            Action::Calibrate,
-            true,
-            !m.busy() || m.calibrating(),
-        );
-        self.field_row(
-            m,
-            469.,
-            "Delay between attack clicks",
-            format!("{} ms", m.cfg.attack_click_delay_ms),
-            Field::AttackDelay,
-        );
-        for (i, line) in wrapped(&m.note, 54).into_iter().take(2).enumerate() {
+        for (i, (label, value, color)) in [
+            ("Gold collected", format_number(s.gold), 0xffffd34f),
+            ("Elixir collected", format_number(s.elixir), 0xffff78df),
+            (
+                "Dark elixir collected",
+                format_number(s.dark_elixir),
+                0xffc49de7,
+            ),
+            ("Total attacks", format_number(s.attacks), CYAN),
+            ("Active runtime", time, TEXT),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 229. + i as f32 * 58.;
+            self.fill(R::new(32., y + 45., W - 64., 1.), 0., EDGE);
+            self.text(R::new(34., y, 186., 40.), label, 14., Align::Left, TEXT);
             self.text(
-                R::new(32., 512. + 19. * i as f32, W - 64., 21.),
-                line,
-                12.5,
-                Align::Left,
-                CYAN,
+                R::new(223., y, W - 257., 40.),
+                value,
+                16.,
+                Align::Right,
+                color,
             );
         }
     }
@@ -719,7 +652,7 @@ pub fn render(m: &Dashboard) -> View {
     match m.tab {
         Tab::Home => v.home(m),
         Tab::Settings => v.settings(m),
-        Tab::Attack => v.calibration(m),
+        Tab::Statistics => v.statistics(m),
         Tab::Activity => v.activity(m),
     }
     if let Some(p) = &m.popup {

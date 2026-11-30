@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 mod around;
 mod camera;
 mod opponent;
+pub(crate) mod rewards;
 mod support;
 #[cfg(test)]
 mod tests;
@@ -304,6 +305,7 @@ pub struct AttackSession {
     pending: Option<troops::Placement>,
     accepted: bool,
     returning: bool,
+    reward_recorded: bool,
     spent: Vec<&'static str>,
     around: around::Around,
     support: support::Roster,
@@ -380,6 +382,11 @@ fn battle_view(f: &Frame, session: &AttackSession) -> Option<BattleView> {
 }
 
 fn return_to_village(io: &mut impl HomeIo, session: &mut AttackSession, home: Point) -> Result<()> {
+    if !session.reward_recorded {
+        io.step("Auto Attack / read battle rewards");
+        io.record_result()?;
+        session.reward_recorded = true;
+    }
     io.step("Auto Attack / return to Home Village");
     // A pause may arrive after posting this tap but before the new frame arrives.
     session.returning = true;

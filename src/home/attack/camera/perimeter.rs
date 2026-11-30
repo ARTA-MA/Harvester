@@ -194,20 +194,24 @@ impl Perimeter {
     }
 
     fn levels(&self) -> Option<[f64; 4]> {
-        // Short boundary steps around individual buildings have different
-        // intercepts. Estimate each world side from its densest band of runs.
+        // On progress bases long rows inside the base can outnumber the outer
+        // boundary. Prefer the outermost band supported along a stretch of ground.
         let mut levels = [0.; 4];
         for (edge, sites) in self.sites.iter().enumerate() {
             let slope = self.signed_slope(edge);
-            let mut intercepts: Vec<_> = sites
+            let outward = if edge == NW || edge == NE { 1. } else { -1. };
+            let mut samples: Vec<_> = sites
                 .iter()
-                .map(|s| s.world[1] - slope * s.world[0])
+                .map(|site| {
+                    let [x, y] = site.world;
+                    ((y - slope * x) * outward, x)
+                })
                 .collect();
-            intercepts.sort_by(f64::total_cmp);
+            samples.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut first = 0;
             let mut strongest = 0..0;
-            for end in 0..intercepts.len() {
-                while intercepts[end] - intercepts[first] > 0.105 {
+            for end in 0..samples.len() {
+                while samples[end].0 - samples[first].0 > 0.105 {
                     first += 1;
                 }
                 if end + 1 - first > strongest.len() {
@@ -217,7 +221,28 @@ impl Perimeter {
             if strongest.len() < 5 {
                 return None;
             }
-            levels[edge] = intercepts[strongest.start + strongest.len() / 2];
+            let needed = strongest.len().div_ceil(4).max(8);
+            let mut end = 0;
+            let mut chosen = strongest;
+            for start in 0..samples.len() {
+                while end < samples.len() && samples[end].0 - samples[start].0 <= 0.105 {
+                    end += 1;
+                }
+                if end - start < needed {
+                    continue;
+                }
+                let band = &samples[start..end];
+                let (lo, hi) = band
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, x)| {
+                        (lo.min(x), hi.max(x))
+                    });
+                if hi - lo >= 0.045 {
+                    chosen = start..end;
+                    break;
+                }
+            }
+            levels[edge] = samples[chosen.start + chosen.len() / 2].0 * outward;
         }
         let a = levels[SE] - levels[NW];
         let b = levels[SW] - levels[NE];
@@ -237,18 +262,13 @@ impl Perimeter {
     }
 
     fn pan(&mut self, io: &mut impl HomeIo, half: Half) -> Result<(Frame, bool)> {
-        let (from, to, step) = match half {
-            Half::UpperRight => (
-                [0.60, 0.35],
-                [0.43, 0.52],
-                "Around the Base / pan to upper-right",
-            ),
-            Half::LowerLeft => (
-                [0.43, 0.52],
-                [0.60, 0.35],
-                "Around the Base / pan to lower-left",
-            ),
+        let step = match half {
+            Half::UpperRight => "Around the Base / pan to upper-right",
+            Half::LowerLeft => "Around the Base / pan to lower-left",
         };
+        let travel = self.pan_delta(half);
+        let from = [0.5, 0.46];
+        let to = [from[0] + travel[0], from[1] + travel[1]];
         io.step(step);
         io.drag(from, to, Duration::from_millis(120))?;
         let mut previous = None;
@@ -270,9 +290,9 @@ impl Perimeter {
             let Ok(delta) = translation(&self.reference, &now) else {
                 continue;
             };
-            let sign = if half == Half::UpperRight { -1. } else { 1. };
             ensure!(
-                delta[0] * sign >= -0.009 && -delta[1] * sign >= -0.014,
+                (0..2).all(|axis| travel[axis].abs() < 0.01
+                    || delta[axis] * travel[axis].signum() >= -0.014),
                 "The map moved opposite to the requested camera drag"
             );
             self.offset = [self.offset[0] + delta[0], self.offset[1] + delta[1]];
@@ -283,9 +303,49 @@ impl Perimeter {
         bail!("The requested camera drag did not produce a settled, registered battlefield")
     }
 
+    fn corner_on_screen(&self, offset: Point, half: Half) -> Option<Point> {
+        let side = self.levels()?;
+        let (a, b) = match half {
+            Half::UpperRight => (NW, NE),
+            Half::LowerLeft => (SE, SW),
+        };
+        Some([
+            (side[a] - side[b]) / (2. * self.slope) + offset[0],
+            (side[a] + side[b]) * 0.5 + offset[1],
+        ])
+    }
+
+    fn pan_delta(&self, half: Half) -> Point {
+        if let Some([x, y]) = self.corner_on_screen(self.offset, half)
+            && (!(0.025..0.975).contains(&x) || !(0.055..0.81).contains(&y))
+        {
+            // Bring the clipped corner inside the field without sweeping a
+            // horizontally centered map sideways on every vertical drag.
+            let dy = match half {
+                Half::UpperRight => 0.21,
+                Half::LowerLeft => 0.66,
+            };
+            return [
+                (x.clamp(0.22, 0.78) - x).clamp(-0.17, 0.17),
+                (dy - y).clamp(-0.20, 0.20),
+            ];
+        }
+        match half {
+            Half::UpperRight => [-0.17, 0.17],
+            Half::LowerLeft => [0.17, -0.17],
+        }
+    }
+
     pub(in crate::home::attack) fn half_visible(&self, frame: &Frame, half: Half) -> Result<()> {
+        let offset = self.frame_offset(frame)?;
+        let [x, y] = self
+            .corner_on_screen(offset, half)
+            .context("Could not locate the deployment perimeter")?;
+        ensure!(
+            (0.025..0.975).contains(&x) && (0.055..0.81).contains(&y),
+            "The {half:?} end of the deployment perimeter is outside the playable view"
+        );
         if self.routes.iter().any(|route| route.half == half) {
-            let offset = self.frame_offset(frame)?;
             for route in self.routes.iter().filter(|r| r.half == half) {
                 route.visible_points(offset)?;
             }
@@ -388,15 +448,6 @@ impl Perimeter {
             inward,
             world,
         });
-        Ok(())
-    }
-
-    pub(in crate::home::attack) fn routes_visible(&self, frame: &Frame, half: Half) -> Result<()> {
-        let offset = self.frame_offset(frame)?;
-        let routes = self.routes.iter().filter(|route| route.half == half);
-        for route in routes {
-            route.project(offset)?;
-        }
         Ok(())
     }
 

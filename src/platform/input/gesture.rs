@@ -77,7 +77,7 @@ fn in_frame(size: [usize; 2], point: [i32; 2]) -> bool {
     (0..2).all(|i| point[i] >= 0 && (point[i] as usize) < size[i])
 }
 
-/// Choose one recognized render child by its client bounds, independently of occlusion and focus.
+/// Resolve the input receiver for a point inside the game's render bounds.
 pub fn gesture_target(game: GameWindow, frame_size: [usize; 2], point: [i32; 2]) -> Result<HWND> {
     let _dpi = DpiContext::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
     let origin = frame_origin(game, frame_size)?;
@@ -85,14 +85,16 @@ pub fn gesture_target(game: GameWindow, frame_size: [usize; 2], point: [i32; 2])
         in_frame(frame_size, point),
         "Gesture position {point:?} is outside the captured frame"
     );
-    let mut targets = click_targets(game.hwnd());
-    if targets.len() > 1 {
-        targets.pop(); // Game input children exist; reject points in the host window's chrome.
-    }
-    for target in targets {
+    let root = game.hwnd();
+    let targets = click_targets(root);
+    let root_receives_input = targets.first() == Some(&root);
+    for &target in &targets {
+        if target == root && targets.len() > 1 {
+            continue; // A render child defines the playable area inside the host.
+        }
         let anchor = local_anchor(target, origin, point)?;
         if anchor.at_size(anchor.size).is_some() {
-            return Ok(target);
+            return Ok(if root_receives_input { root } else { target });
         }
     }
     anyhow::bail!("No game input surface contains frame position {point:?}")

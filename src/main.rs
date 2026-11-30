@@ -37,8 +37,6 @@ struct Args {
     #[arg(long)]
     menu: bool,
     #[arg(long)]
-    calibrate: bool,
-    #[arg(long)]
     selftest: bool,
     #[arg(long)]
     regression: bool,
@@ -192,39 +190,19 @@ fn inspect(path: &Path, backend: Backend) -> Result<serde_json::Value> {
     value["backend"] = serde_json::json!(ocr.backend());
     Ok(value)
 }
-fn calibrate(cfg: &mut Config, path: &Path) -> Result<()> {
-    anyhow::ensure!(
-        !cfg.window_title.trim().is_empty(),
-        "Open Harvester and choose the game window in Settings first."
-    );
-    let Some(point) = harvester::platform::calibrate_next(&cfg.window_title, || false)? else {
-        return Ok(());
-    };
-    cfg.record_calibration(point);
-    cfg.save(path)?;
-    println!("Saved to {}", path.display());
-    Ok(())
-}
 fn guide() {
     println!(
-        "=== Harvester setup ===\n1. Open Clash of Clans in Google Play Games and choose its window in Harvester Settings.\n2. For loot search or Auto Attack, enter multiplayer search and select Calibrate Next in the Attack tab. Click the center of Next in the game to record the position and skip the current base.\n3. Choose loot thresholds and the optional Auto Attack and Auto Wall Upgrades on Home. Set the storage percentage that triggers wall upgrades. Start automation in Home Village, or start a loot-only search on an opponent.\n4. Start, Pause and Stop are available on Home. In the console runner, F6 starts or pauses and F7 stops."
+        "=== Harvester setup ===\n1. Open Clash of Clans in Google Play Games and choose its window in Harvester Settings.\n2. Harvester finds Next automatically on the opponent screen.\n3. Choose loot thresholds and the optional Auto Attack and Auto Wall Upgrades on Home. Set the storage percentage that triggers wall upgrades. Start automation in Home Village, or start a loot-only search on an opponent.\n4. Start, Pause and Stop are available on Home. In the console runner, F6 starts or pauses and F7 stops."
     );
 }
 fn menu(mut cfg: Config, path: &Path) -> Result<()> {
     let mut ocr = None;
     loop {
         println!(
-            "\n=== Harvester ===\nmin gold={}  min elixir={}  require={}  Next={}  mode={}\n1) Setup guide\n2) Calibrate Next button\n3) Set loot thresholds\n4) Self-test + backend benchmark\n5) Start bot\n6) Toggle visible mode\n0) Exit",
+            "\n=== Harvester ===\nmin gold={}  min elixir={}  require={}  mode={}\n1) Setup guide\n2) Lifetime statistics\n3) Set loot thresholds\n4) Self-test + backend benchmark\n5) Start bot\n6) Toggle visible mode\n0) Exit",
             format_number(cfg.min_gold),
             format_number(cfg.min_elixir),
             cfg.require,
-            if !cfg.needs_next() {
-                "unused for walls"
-            } else if !cfg.needs_calibration() {
-                "set"
-            } else {
-                "NOT CALIBRATED"
-            },
             if cfg.stay_visible {
                 "visible"
             } else {
@@ -239,11 +217,12 @@ fn menu(mut cfg: Config, path: &Path) -> Result<()> {
         }
         match s.trim() {
             "1" => guide(),
-            "2" => {
-                if let Err(error) = calibrate(&mut cfg, path) {
-                    eprintln!("{error:#}");
-                }
-            }
+            "2" => println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &harvester::statistics::StatsStore::beside(path).load()?
+                )?
+            ),
             "3" => {
                 for (key, val) in [
                     ("min_gold", &mut cfg.min_gold),
@@ -269,10 +248,6 @@ fn menu(mut cfg: Config, path: &Path) -> Result<()> {
                     println!("Choose the game window in dashboard Settings first.");
                     continue;
                 }
-                if choice == "5" && cfg.needs_calibration() {
-                    println!("Calibrate first (option 2).");
-                    continue;
-                }
                 if ocr.is_none() {
                     ocr = Some(OcrEngine::new(cfg.ocr_backend.parse()?)?);
                 }
@@ -281,7 +256,11 @@ fn menu(mut cfg: Config, path: &Path) -> Result<()> {
                     if !selftest(engine)? {
                         println!("self-test had mismatches");
                     }
-                } else if let Err(error) = runtime::run(&cfg, engine) {
+                } else if let Err(error) = runtime::run(
+                    &cfg,
+                    engine,
+                    &harvester::statistics::StatsStore::beside(path),
+                ) {
                     eprintln!("[bot] stopped: {error:#}");
                 }
             }
@@ -322,9 +301,6 @@ fn dispatch(args: Args) -> Result<()> {
     if let Some(backend) = args.backend {
         cfg.ocr_backend = backend;
     }
-    if args.calibrate {
-        return calibrate(&mut cfg, &config);
-    }
     if args.menu {
         return menu(cfg, &config);
     }
@@ -342,12 +318,13 @@ fn dispatch(args: Args) -> Result<()> {
         !cfg.window_title.trim().is_empty(),
         "Open Harvester and choose the game window in Settings first."
     );
-    if cfg.needs_calibration() {
-        anyhow::bail!("regions.next is not set. Run with --calibrate or --menu");
-    }
     cfg.validate_runtime()?;
     let mut ocr = OcrEngine::new(cfg.ocr_backend.parse()?)?;
-    runtime::run(&cfg, &mut ocr)
+    runtime::run(
+        &cfg,
+        &mut ocr,
+        &harvester::statistics::StatsStore::beside(&config),
+    )
 }
 #[cfg(windows)]
 fn main() -> Result<()> {
@@ -363,7 +340,6 @@ fn main() -> Result<()> {
             Some(
                 "--run"
                     | "--menu"
-                    | "--calibrate"
                     | "--help"
                     | "-h"
                     | "--selftest"
@@ -385,7 +361,7 @@ fn main() -> Result<()> {
                 && console
                 && switches
                     .iter()
-                    .any(|s| matches!(s.to_str(), Some("--menu" | "--run" | "--calibrate")))
+                    .any(|s| matches!(s.to_str(), Some("--menu" | "--run")))
                 && inherited
                     .iter()
                     .all(|(_, h)| h.is_null() || *h == INVALID_HANDLE_VALUE)

@@ -1,11 +1,12 @@
 use crate::{
-    config::{ClientAnchor, Config},
+    config::Config,
     imaging::{self, Frame},
     logic::{Budget, Decision, format_number},
     ocr::OcrEngine,
     platform::{
         self, GameWindow, Hotkey, Hotkeys, VirtualDesktop, WindowCapture, desktop::GameDesktop,
     },
+    statistics::{Statistics, StatsStore},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -56,6 +57,7 @@ impl RuntimeControl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeEvent {
+    Statistics(Statistics),
     Running,
     Step(String),
     Paused(String),
@@ -77,7 +79,6 @@ pub enum RuntimeEvent {
 struct Target {
     game: GameWindow,
     capture: WindowCapture,
-    anchor: Option<ClientAnchor>,
     frame_size: [usize; 2],
     focused: bool,
 }
@@ -103,6 +104,7 @@ impl Target {
 }
 struct NativeFlow<'a> {
     target: &'a mut Target,
+    stats: &'a StatsStore,
     ocr: &'a mut OcrEngine,
     control: &'a RuntimeControl,
     clock: Instant,
@@ -215,25 +217,15 @@ impl FlowIo for NativeFlow<'_> {
             return Ok(false);
         }
         let active = || self.control.is_active();
-        let calibration = || self.target.anchor.context("Next button is not calibrated");
+        let Some((size, point)) = self.visible_next else {
+            anyhow::bail!(
+                "Next button image was not visible on the current opponent. Resume when Next is visible"
+            );
+        };
         match route {
-            NextRoute::Touch => {
-                let (size, point) = if let Some(visual) = self.visible_next {
-                    visual
-                } else {
-                    (
-                        self.target.frame_size,
-                        platform::calibrated_frame_point(game, calibration()?)?,
-                    )
-                };
-                platform::touch_frame(game, size, &[point], active)
-            }
+            NextRoute::Touch => platform::touch_frame(game, size, &[point], active),
             NextRoute::Window(target) => {
-                let anchor = if let Some((size, point)) = self.visible_next {
-                    platform::frame_anchor(game, size, point)?
-                } else {
-                    calibration()?
-                };
+                let anchor = platform::frame_anchor(game, size, point)?;
                 platform::dispatch_next(game, target as HWND, anchor, active)
             }
         }
@@ -376,7 +368,7 @@ fn inspect_base(
             }
             ClickResult::Rejected => {
                 return Ok(Outcome::Pause(
-                    "Next remained visible on the same opponent after input retries. Check the Next calibration and resume".into(),
+                    "Next remained visible on the same opponent after input retries. Resume when the Next button is visible".into(),
                 ));
             }
         }
@@ -384,14 +376,15 @@ fn inspect_base(
     Ok(Outcome::Continue)
 }
 
-pub fn run(cfg: &Config, ocr: &mut OcrEngine) -> Result<()> {
+pub fn run(cfg: &Config, ocr: &mut OcrEngine, stats: &StatsStore) -> Result<()> {
     let control = RuntimeControl::new(false);
     let _console_cancel =
         platform::ConsoleCancel::start(control.active.clone(), control.quit.clone())?;
     let game = GameWindow::from_title(&cfg.window_title)?;
     let keys = Hotkeys::start(control.active.clone(), control.quit.clone())?;
     println!("[bot] F6 = start/pause, F7 = menu.");
-    run_controlled(cfg, ocr, &control, game, |event| match event {
+    run_controlled(cfg, ocr, &control, game, stats, |event| match event {
+        RuntimeEvent::Statistics(_) => {}
         RuntimeEvent::Running => println!("[bot] RUNNING"),
         RuntimeEvent::Step(step) => println!("[bot] {step}"),
         RuntimeEvent::Paused(reason) => println!("[bot] paused: {reason}. F6 to resume."),
@@ -417,12 +410,46 @@ pub fn run_controlled(
     ocr: &mut OcrEngine,
     control: &RuntimeControl,
     game: GameWindow,
+    stats: &StatsStore,
     mut events: impl FnMut(RuntimeEvent),
 ) -> Result<()> {
-    let result = search(cfg, ocr, control, game, &mut events);
+    let mut started: Option<Instant> = None;
+    let mut clock_error = None;
+    let result = search(cfg, ocr, control, game, stats, &mut |event| {
+        let now = Instant::now();
+        let paused = matches!(event, RuntimeEvent::Paused(_) | RuntimeEvent::Match { .. });
+        if let Some(since) = started
+            && (paused
+                || !matches!(event, RuntimeEvent::Statistics(_))
+                    && now.duration_since(since) >= Duration::from_secs(20))
+        {
+            match stats.add_runtime(now.duration_since(since).as_millis() as u64) {
+                Ok(totals) => events(RuntimeEvent::Statistics(totals)),
+                Err(e) => {
+                    clock_error = Some(e);
+                    control.stop();
+                }
+            }
+            started = (!paused).then_some(now);
+        }
+        if event == RuntimeEvent::Running {
+            started.get_or_insert(now);
+        }
+        events(event);
+    });
+    let final_time = started
+        .map(|since| stats.add_runtime(since.elapsed().as_millis() as u64))
+        .transpose();
+    if let Ok(Some(totals)) = &final_time {
+        events(RuntimeEvent::Statistics(*totals));
+    }
     control.stop();
     events(RuntimeEvent::Stopped);
-    result
+    result?;
+    if let Some(error) = clock_error {
+        return Err(error);
+    }
+    final_time.map(|_| ())
 }
 
 fn search(
@@ -430,10 +457,10 @@ fn search(
     ocr: &mut OcrEngine,
     control: &RuntimeControl,
     game: GameWindow,
+    stats: &StatsStore,
     events: &mut impl FnMut(RuntimeEvent),
 ) -> Result<()> {
     cfg.validate_runtime()?;
-    ensure!(!cfg.needs_calibration(), "Next button is not calibrated");
     if control.is_stopped() {
         return Ok(());
     }
@@ -481,13 +508,8 @@ fn search(
             );
             if target.is_none() {
                 let mut prepare = || -> Result<Target> {
-                    let anchor = cfg
-                        .needs_next()
-                        .then(|| platform::next_anchor(game.hwnd(), &cfg.regions))
-                        .transpose()?;
                     let target = Target {
                         game,
-                        anchor,
                         frame_size: [0; 2],
                         focused: platform::game_focused(game),
                         capture: WindowCapture::new(game.hwnd())?,
@@ -515,6 +537,7 @@ fn search(
                 }
             }
             let mut io = NativeFlow {
+                stats,
                 target: target.as_mut().context("Capture context was lost")?,
                 ocr,
                 control,

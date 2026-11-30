@@ -137,6 +137,7 @@ try {
     if ($hasDashboard) {
         $help = Get-Content -LiteralPath (Join-Path $out 'help.stdout.log') -Raw
         if ($help -notmatch '--menu\b' -or $help -notmatch '--run\b') { throw 'Missing console entry points in CLI help output' }
+        if ($help -match '--calibrate\b') { throw 'Packaged CLI still exposes Next calibration' }
         $runnerConfig = Join-Path $Package 'config.json'
         $configSource = @($sourceFiles | Where-Object { $_.path -ceq 'config.example.json' })
         $configHash = (Get-FileHash -LiteralPath $runnerConfig -Algorithm SHA256).Hash
@@ -146,9 +147,9 @@ try {
         if ($defaults.window_title -cne '' -or $defaults.min_gold -ne 2000000 -or $defaults.min_elixir -ne 2000000 -or $defaults.max_skips -ne 200) { throw 'Expected an unselected window and the default loot thresholds and skip limit' }
         if ($defaults.auto_attack -isnot [bool] -or $defaults.auto_attack -or $defaults.auto_wall_upgrades -isnot [bool] -or $defaults.auto_wall_upgrades -or $defaults.wall_storage_percent -ne 90) { throw 'Expected independent opt-ins disabled and a 90 percent wall storage trigger' }
         if ($defaults.panel_timeout -ne 20) { throw 'Expected a default loot detection timeout of 20 seconds' }
-        if ($null -eq $defaults.regions -or $null -eq $defaults.regions.PSObject.Properties['next'] -or $null -ne $defaults.regions.next -or $null -ne $defaults.regions.next_client) { throw 'Packaged configuration must start uncalibrated' }
-        Run-Check 'uncalibrated-runner' @('--run','--config',$runnerConfig) 1
-        if ((Get-Content -LiteralPath (Join-Path $out 'uncalibrated-runner.stderr.log') -Raw) -notmatch '(game window|calibrat|regions\.next)') { throw 'Explicit runner did not report the missing game window or calibration' }
+        if ($defaults.PSObject.Properties['regions']) { throw 'Default Next detection should use the image alone' }
+        Run-Check 'unselected-runner' @('--run','--config',$runnerConfig) 1
+        if ((Get-Content -LiteralPath (Join-Path $out 'unselected-runner.stderr.log') -Raw) -notmatch 'game window') { throw 'Explicit runner did not report the missing game window' }
         $dashboard = Join-Path $out 'dashboard'
         & (Join-Path $PSScriptRoot 'verify-gui.ps1') -Executable $exe -ConfigTemplate (Join-Path $Package 'config.json') -OutputDirectory $dashboard
         $checks += [ordered]@{name='dashboard'; exit_code=0; expected_exit=0; report=(Join-Path $dashboard 'result.json')}
@@ -157,6 +158,13 @@ try {
     Run-Check 'unknown-option' @('--unknown-option') 2
     Run-Check 'platform-selftest' @('--platform-selftest')
     Run-Check 'selftest-cpu' @('--selftest','--backend','cpu')
+    $battleResult = Join-Path $root 'tests/fixtures/home/attack/result-rewards.png'
+    Run-Check 'inspect-battle-rewards' @('--inspect-image',$battleResult,'--backend','cpu')
+    $reading = Get-Content -LiteralPath (Join-Path $out 'inspect-battle-rewards.stdout.log') -Raw | ConvertFrom-Json
+    if (($reading.battle_rewards.base -join ',') -cne '465656,771722,7555' -or
+        ($reading.battle_rewards.bonus -join ',') -cne '288000,288000,2160') {
+        throw 'Packaged result OCR differs from the base or bonus reward labels'
+    }
     $env:COC_ORT_PROFILE_DIR = Join-Path $out 'profiles-cpu'
     Run-Check 'regression-cpu' @('--regression','--backend','cpu')
     if ($Gpu) {

@@ -16,8 +16,5 @@
   "stop_on_progress_base": true,
   "stay_visible": true,
   "ocr_backend": "auto",
-  "window_title": "",
-  "regions": {
-    "next": null
-  }
+  "window_title": ""
 }

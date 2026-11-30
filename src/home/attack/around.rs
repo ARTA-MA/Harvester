@@ -29,7 +29,6 @@ pub(super) struct Around {
     phase: Phase,
     map: Option<Perimeter>,
     army: Vec<Stack>,
-    overview: bool,
 }
 
 // Alternate odd remainders across stacks so the whole army also splits ceil/floor.
@@ -102,20 +101,13 @@ pub(crate) fn deploy_around_and_return(
             map.remember(&frame, half, 24, true)?;
             map.remember(&frame, half, 5, false)?;
         }
-        session.around.overview = [Half::UpperRight, Half::LowerLeft]
-            .into_iter()
-            .all(|half| map.routes_visible(&frame, half).is_ok());
         session.around.map = Some(map);
     }
     loop {
         let phase = session.around.phase;
         let (next, result) = match phase {
             Phase::UpperTroops => (
-                if session.around.overview {
-                    Phase::UpperSpells
-                } else {
-                    Phase::LowerTroops
-                },
+                Phase::LowerTroops,
                 deploy_half(io, session, Half::UpperRight, frame),
             ),
             Phase::LowerTroops => (
@@ -175,16 +167,12 @@ fn position(
     half: Half,
     frame: Frame,
 ) -> Result<Frame> {
-    let view = if session.around.overview {
-        frame
-    } else {
-        session
-            .around
-            .map
-            .as_mut()
-            .context("Missing perimeter map")?
-            .position(io, half, frame)?
-    };
+    let view = session
+        .around
+        .map
+        .as_mut()
+        .context("Missing perimeter map")?
+        .position(io, half, frame)?;
     session.verify_opponent(&view)?;
     Ok(view)
 }
@@ -203,16 +191,12 @@ fn support_phase(
         .map
         .as_ref()
         .context("Missing perimeter map")?;
-    let mut points = map.points(&f, half, count, spell)?;
-    let mut wave = if half == Half::LowerLeft {
+    let points = map.points(&f, half, count, spell)?;
+    let wave = if half == Half::LowerLeft {
         support::SpellWave::First
     } else {
         support::SpellWave::Second
     };
-    if session.around.overview && spell {
-        points.extend(map.points(&f, Half::LowerLeft, count, true)?);
-        wave = support::SpellWave::All;
-    }
     if spell {
         support::cast_totems(io, session, &points, wave, f)
     } else {
@@ -234,10 +218,10 @@ fn deploy_half(
     for i in 0..session.around.army.len() {
         let stack = session.around.army[i];
         let lower_count = stack.card.count - stack.first;
-        let (quota, goal) = match (session.around.overview, half) {
-            (true, _) => (stack.card.count, 0),
-            (_, Half::UpperRight) => (stack.first, lower_count),
-            (_, Half::LowerLeft) => (lower_count, 0),
+        // A count change in a combined burst cannot tell which half accepted the troops.
+        let (quota, goal) = match half {
+            Half::UpperRight => (stack.first, lower_count),
+            Half::LowerLeft => (lower_count, 0),
         };
         if quota == 0 {
             continue;
@@ -265,13 +249,7 @@ fn deploy_half(
                     .map
                     .as_ref()
                     .context("Missing perimeter map")?;
-                let points = if session.around.overview {
-                    let mut both = map.points(frame, Half::UpperRight, stack.first, false)?;
-                    both.extend(map.points(frame, Half::LowerLeft, lower_count, false)?);
-                    both
-                } else {
-                    map.points(frame, half, quota, false)?
-                };
+                let points = map.points(frame, half, quota, false)?;
                 // Interleave the three sections and resume at the observed position in the wave.
                 let third = points.len().div_ceil(3);
                 Ok((0..third)

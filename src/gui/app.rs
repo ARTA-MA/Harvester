@@ -1,20 +1,17 @@
 use super::motion::Motion;
 use anyhow::{Result, ensure};
 use harvester::{
-    config::{AttackType, Calibration, Config},
+    config::{AttackType, Config},
     logic::format_number,
     ocr::OcrEngine,
-    platform::{self, GameWindow},
+    platform::GameWindow,
     runtime::{self, RuntimeControl, RuntimeEvent},
+    statistics::{Statistics, StatsStore},
 };
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
-    },
+    sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -23,16 +20,16 @@ use std::{
 pub enum Tab {
     Home,
     Settings,
-    Attack,
+    Statistics,
     Activity,
 }
 impl Tab {
-    pub const ALL: [Self; 4] = [Self::Home, Self::Settings, Self::Attack, Self::Activity];
+    pub const ALL: [Self; 4] = [Self::Home, Self::Settings, Self::Statistics, Self::Activity];
     pub fn name(self) -> &'static str {
         match self {
             Self::Home => "Home",
             Self::Settings => "Settings",
-            Self::Attack => "Attack",
+            Self::Statistics => "Statistics",
             Self::Activity => "Activity",
         }
     }
@@ -78,7 +75,6 @@ pub enum Action {
     Progress,
     AutoAttack,
     AutoWalls,
-    Calibrate,
     Test,
     Start,
     Stop,
@@ -110,13 +106,11 @@ impl Popup {
 }
 enum Event {
     Runtime(RuntimeEvent),
-    Calibrated(Option<Calibration>),
     TestResult(String),
     Error(String),
 }
 enum Task {
     Search(RuntimeControl),
-    Calibrate(Arc<AtomicBool>),
     Test,
 }
 struct Worker {
@@ -125,6 +119,8 @@ struct Worker {
 }
 pub struct Dashboard {
     pub cfg: Config,
+    pub statistics: Statistics,
+    pub stats_error: Option<String>,
     path: PathBuf,
     pub tab: Tab,
     pub popup: Option<Popup>,
@@ -156,6 +152,8 @@ impl Dashboard {
     pub fn new(cfg: Config, path: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            statistics: Statistics::default(),
+            stats_error: None,
             cfg,
             path,
             tab: Tab::Settings,
@@ -186,8 +184,7 @@ impl Dashboard {
         }
     }
     pub fn restore_game(&mut self, windows: &[(GameWindow, String)]) {
-        // An uncalibrated older config may still contain the old example game title.
-        if !self.cfg.needs_calibration() && !self.cfg.window_title.trim().is_empty() {
+        if !self.cfg.window_title.trim().is_empty() {
             let mut matches = windows
                 .iter()
                 .filter(|(_, title)| title == &self.cfg.window_title);
@@ -205,12 +202,6 @@ impl Dashboard {
     }
     pub fn searching(&self) -> bool {
         matches!(self.worker.as_ref().map(|w| &w.task), Some(Task::Search(_)))
-    }
-    pub fn calibrating(&self) -> bool {
-        matches!(
-            self.worker.as_ref().map(|w| &w.task),
-            Some(Task::Calibrate(_))
-        )
     }
     pub fn testing(&self) -> bool {
         matches!(self.worker.as_ref().map(|w| &w.task), Some(Task::Test))
@@ -259,6 +250,15 @@ impl Dashboard {
         }
     }
     pub fn switch_tab(&mut self, tab: Tab) {
+        if tab == Tab::Statistics {
+            match StatsStore::beside(&self.path).load() {
+                Ok(totals) => {
+                    self.statistics = totals;
+                    self.stats_error = None;
+                }
+                Err(error) => self.stats_error = Some(format!("{error:#}")),
+            }
+        }
         self.motion.navigate(tab);
         self.tab = tab;
         self.popup = None;
@@ -349,35 +349,11 @@ impl Dashboard {
             );
             return;
         }
-        let ambiguous = self
-            .windows
-            .iter()
-            .filter(|(_, name)| name == title)
-            .count()
-            > 1;
-        let changed = self
-            .game
-            .map_or(self.cfg.window_title != *title || ambiguous, |old| {
-                old != *game
-            });
         self.game = Some(*game);
         self.cfg.window_title.clone_from(title);
-        if changed {
-            self.cfg.regions.next = None;
-            self.cfg.regions.next_client = None;
-            self.cfg.regions.next_present = true;
-        }
-        if self.cfg.needs_calibration() {
-            self.switch_tab(Tab::Attack);
-            self.focused = Some(Action::Calibrate);
-            self.feedback("Calibrate Next", "Game window selected.");
-        } else if !self.cfg.needs_next() {
-            self.switch_tab(Tab::Home);
-            self.focused = Some(Action::Start);
-            self.feedback("Ready", "Game window selected for wall upgrades.");
-        } else {
-            self.feedback("Ready", "Game window selected. Saved calibration is ready.");
-        }
+        self.switch_tab(Tab::Home);
+        self.focused = Some(Action::Start);
+        self.feedback("Ready", "Game window selected.");
     }
     fn live_game(&mut self) -> Option<GameWindow> {
         if let Some(game) = self.game.filter(|g| g.is_open()) {
@@ -479,7 +455,6 @@ impl Dashboard {
         if let Some(w) = &self.worker {
             match &w.task {
                 Task::Search(c) => c.stop(),
-                Task::Calibrate(c) => c.store(true, Ordering::Release),
                 Task::Test => {}
             }
         }
@@ -499,15 +474,6 @@ impl Dashboard {
             return;
         }
         let Some(game) = self.live_game() else { return };
-        if self.cfg.needs_calibration() {
-            self.switch_tab(Tab::Attack);
-            self.focused = Some(Action::Calibrate);
-            self.feedback(
-                "Calibrate Next",
-                "Calibrate the Next button before starting.",
-            );
-            return;
-        }
         if let Err(e) = self.cfg.validate_runtime() {
             self.feedback("Check settings", format!("{e:#}"));
             return;
@@ -522,12 +488,13 @@ impl Dashboard {
         let cfg = self.cfg.clone();
         let control = RuntimeControl::new(true);
         let worker_control = control.clone();
+        let stats = StatsStore::beside(&self.path);
         let tx = self.tx.clone();
         let thread = thread::spawn(move || {
             let work = || -> Result<()> {
                 let mut ocr = OcrEngine::new(cfg.ocr_backend.parse()?)?;
                 if !worker_control.is_stopped() {
-                    runtime::run_controlled(&cfg, &mut ocr, &worker_control, game, |e| {
+                    runtime::run_controlled(&cfg, &mut ocr, &worker_control, game, &stats, |e| {
                         let _ = tx.send(Event::Runtime(e));
                     })?;
                 }
@@ -539,35 +506,6 @@ impl Dashboard {
         });
         self.worker = Some(Worker {
             task: Task::Search(control),
-            thread,
-        });
-    }
-    pub fn calibrate(&mut self) {
-        if self.calibrating() {
-            self.stop();
-            return;
-        }
-        if self.busy() {
-            return;
-        }
-        let Some(game) = self.live_game() else { return };
-        self.switch_tab(Tab::Attack);
-        self.feedback(
-            "Calibrating",
-            "Click the center of Next in the game. Esc cancels.",
-        );
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel = cancelled.clone();
-        let tx = self.tx.clone();
-        let thread = thread::spawn(move || {
-            let event = match platform::calibrate_window(game, || cancel.load(Ordering::Acquire)) {
-                Ok(p) => Event::Calibrated(p),
-                Err(e) => Event::Error(format!("{e:#}")),
-            };
-            let _ = tx.send(event);
-        });
-        self.worker = Some(Worker {
-            task: Task::Calibrate(cancelled),
             thread,
         });
     }
@@ -602,6 +540,11 @@ impl Dashboard {
     }
     fn receive(&mut self, e: Event) {
         match e {
+            Event::Runtime(RuntimeEvent::Statistics(totals)) => {
+                self.statistics = totals;
+                self.stats_error = None;
+                self.dirty = true;
+            }
             Event::Runtime(RuntimeEvent::Running) => {
                 if self.cfg.auto_attack || self.cfg.auto_wall_upgrades {
                     self.feedback("Running", "Home Village session started");
@@ -639,14 +582,6 @@ impl Dashboard {
                 self.status = "Stopped".into();
                 self.record("Search stopped");
             }
-            Event::Calibrated(Some(p)) => {
-                self.cfg.record_calibration(p);
-                self.switch_tab(Tab::Home);
-                self.focused = Some(Action::Start);
-                self.feedback("Ready", "Next button calibrated. Start when you’re ready.");
-                self.save();
-            }
-            Event::Calibrated(None) => self.feedback("Ready", "Calibration cancelled."),
             Event::TestResult(s) => self.feedback("Test passed", s),
             Event::Error(s) => self.feedback("Needs attention", s),
         }

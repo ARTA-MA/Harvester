@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,23 +43,6 @@ impl ClientAnchor {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Calibration {
-    pub screen: [i32; 2],
-    pub client: ClientAnchor,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Regions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next: Option<[i32; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_client: Option<ClientAnchor>,
-    #[serde(skip)]
-    pub next_present: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub min_gold: i64,
@@ -82,7 +65,6 @@ pub struct Config {
     pub stay_visible: bool,
     pub ocr_backend: String,
     pub window_title: String,
-    pub regions: Regions,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -107,24 +89,12 @@ impl Default for Config {
             stay_visible: false,
             ocr_backend: "auto".into(),
             window_title: String::new(),
-            regions: Regions {
-                next: None,
-                next_client: None,
-                next_present: true,
-                extra: BTreeMap::new(),
-            },
             extra: BTreeMap::new(),
         }
     }
 }
 impl Config {
     pub const MAX_ATTACK_DELAY_MS: u32 = 5000;
-    pub fn needs_next(&self) -> bool {
-        self.auto_attack || !self.auto_wall_upgrades
-    }
-    pub fn needs_calibration(&self) -> bool {
-        self.needs_next() && self.regions.next.is_none() && self.regions.next_client.is_none()
-    }
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -134,19 +104,19 @@ impl Config {
             let value: Value = serde_json::from_slice(&fs::read(path).context("Read settings")?)
                 .context("Malformed config JSON; file left unchanged")?;
             let object = value.as_object().context("Config must be a JSON object")?;
-            let regions_next_present = object
-                .get("regions")
-                .map(|r| r.as_object().is_some_and(|v| v.contains_key("next")))
-                .unwrap_or(true);
             for (key, value) in object {
                 if key != "wall_upgrade_limit" {
                     defaults[key] = value.clone();
                 }
             }
-            let mut cfg: Self = serde_json::from_value(defaults)
-                .context("Invalid setting type or incomplete regions object")?;
-            cfg.regions.next_present = regions_next_present;
-            Ok(cfg)
+            if let Some(regions) = defaults.get_mut("regions").and_then(Value::as_object_mut) {
+                regions.remove("next");
+                regions.remove("next_client");
+                if regions.is_empty() {
+                    defaults.as_object_mut().unwrap().remove("regions");
+                }
+            }
+            serde_json::from_value(defaults).context("Invalid setting type")
         }
     }
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -188,63 +158,14 @@ impl Config {
             g && e
         }
     }
-    pub fn record_next(&mut self, point: [i32; 2]) {
-        self.regions = Regions {
-            next: Some(point),
-            next_client: None,
-            next_present: true,
-            extra: BTreeMap::new(),
-        };
-    }
-    pub fn record_calibration(&mut self, calibration: Calibration) {
-        self.regions.next = Some(calibration.screen);
-        self.regions.next_present = true;
-        self.regions.next_client = Some(calibration.client);
-    }
     pub fn as_json(&self) -> Value {
-        let mut value = serde_json::to_value(self).unwrap_or(json!(null));
-        if self.regions.next_present && self.regions.next.is_none() {
-            value["regions"]["next"] = Value::Null;
-        }
-        value
+        serde_json::to_value(self).expect("Serializable config")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn calibration_roundtrip_and_dpi_scaling() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("config.json");
-        let mut cfg = Config::default();
-        cfg.regions.extra.insert("other".into(), json!(7));
-        let client = ClientAnchor {
-            point: [1798, 830],
-            size: [1920, 1080],
-        };
-        cfg.record_calibration(Calibration {
-            screen: [-122, 830],
-            client,
-        });
-        cfg.save(&path)?;
-        let saved = Config::load(&path)?;
-        assert_eq!(saved.regions.next, Some([-122, 830]));
-        assert_eq!(saved.regions.next_client, Some(client));
-        assert_eq!(saved.regions.extra["other"], 7);
-        assert_eq!(client.at_size([1920, 1080]), Some([1798, 830]));
-        assert_eq!(client.at_size([2880, 1620]), Some([2697, 1245]));
-        assert!(client.at_size([0, 1080]).is_none());
-        assert!(
-            ClientAnchor {
-                point: [1920, 0],
-                size: [1920, 1080]
-            }
-            .at_size([1920, 1080])
-            .is_none()
-        );
-        Ok(())
-    }
     #[test]
     fn defaults_and_shallow_merge() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -258,20 +179,18 @@ mod tests {
             r#"{"min_gold":2000000,"custom":42,"regions":{"next":[-12,20],"x":3}}"#,
         )?;
         let mut c = Config::load(&p)?;
-        assert!(!c.auto_attack && !c.auto_wall_upgrades && c.needs_next());
+        assert!(!c.auto_attack && !c.auto_wall_upgrades);
         assert_eq!(c.attack_type, AttackType::SingleEdge);
         assert_eq!(c.wall_storage_percent, 90);
         assert_eq!(c.attack_click_delay_ms, 0);
         assert_eq!(c.panel_timeout, 20.0);
         c.panel_timeout = 4.5;
         assert_eq!(c.min_elixir, 1_500_000);
-        assert_eq!(c.regions.next, Some([-12, 20]));
+        assert_eq!(c.extra["regions"], serde_json::json!({"x":3}));
         assert_eq!(c.extra["custom"], 42);
         c.save(&p)?;
         assert_eq!(Config::load(&p)?.panel_timeout, 4.5);
         assert_eq!(Config::load(&p)?.extra["custom"], 42);
-        c.record_next([5, 7]);
-        assert!(c.regions.extra.is_empty());
         fs::write(&p, "{")?;
         assert!(Config::load(&p).is_err());
         Ok(())
@@ -280,20 +199,14 @@ mod tests {
     fn wall_only_runs_without_next_and_both_opt_ins_survive_saving() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.json");
-        let mut cfg = Config::default();
-        for (attack, walls, needs_next) in [
-            (false, false, true),
-            (false, true, false),
-            (true, false, true),
-            (true, true, true),
-        ] {
-            cfg.auto_attack = attack;
-            cfg.auto_wall_upgrades = walls;
-            assert_eq!(cfg.needs_calibration(), needs_next);
-        }
-        cfg.wall_storage_percent = 4;
-        cfg.attack_click_delay_ms = 250;
-        cfg.attack_type = AttackType::AroundTheBase;
+        let mut cfg = Config {
+            auto_attack: true,
+            auto_wall_upgrades: true,
+            wall_storage_percent: 4,
+            attack_click_delay_ms: 250,
+            attack_type: AttackType::AroundTheBase,
+            ..Config::default()
+        };
         cfg.save(&path)?;
         let saved = Config::load(&path)?;
         assert!(saved.auto_attack && saved.auto_wall_upgrades);

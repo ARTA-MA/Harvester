@@ -57,11 +57,11 @@ try {
         passed=$true; executable=$exe; executable_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
         entry_point=$entry; windows_subsystem='GUI'; window_class='HarvesterUI'; window_title='Harvester'
         client_width=$size[0]; client_height=$size[1]; dpi=$size[2]; process_id=$size[3]
-        home=(Join-Path $out 'home.png'); settings=(Join-Path $out 'settings.png'); attack=(Join-Path $out 'attack.png')
-        first_run_game_chosen=$true; guided_to_attack=$true; panel_timeout_seconds=$after.panel_timeout; ocr_backend=$after.ocr_backend
+        home=(Join-Path $out 'home.png'); settings=(Join-Path $out 'settings.png'); statistics=(Join-Path $out 'statistics.png')
+        first_run_game_chosen=$true; guided_to_home=$true; panel_timeout_seconds=$after.panel_timeout; ocr_backend=$after.ocr_backend
         visibility_toggled=$true; enter_saved_max_skips=$true; escape_preserved_values=$true; ctrl_1_home=$true
         threshold_bar_maximum=2000000; exact_entry_above_bar_verified=$true
-        independent_home_automation_options=$true; attack_type=$after.attack_type; wall_storage_percent=$after.wall_storage_percent; walls_start_without_calibration=$true
+        independent_home_automation_options=$true; attack_type=$after.attack_type; wall_storage_percent=$after.wall_storage_percent; walls_start_after_window_selection=$true
         clean_close=$true; isolated_config=$config; private_desktop=$true
     }
     $result | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding UTF8

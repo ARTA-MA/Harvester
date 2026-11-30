@@ -1,3 +1,34 @@
+# Harvester 1.1.7
+
+Released November 30, 2026. [Compare with 1.1.5](https://github.com/ARTA-MA/Harvester/compare/v1.1.5...v1.1.7).
+
+## Scouting and game input
+
+- Choose the game window and start from Home. Harvester locates **Next** from its button image on each opponent. It pauses if it cannot locate the button on a readable opponent. The calibration tab, saved-coordinate fallback, and `--calibrate` command have been removed.
+- Fixed clicks that Google Play Games silently ignored when its main `CROSVM_1` window owned input and the child `subWin` only rendered the game. Harvester uses the render bounds to locate the click and sends it to the input window. This applies to Battle, Next, and window-targeted deployments.
+
+## Lifetime statistics
+
+- **Statistics** replaces the Attack setup tab. It shows collected gold, elixir, and dark elixir, completed attacks, and active runtime. Pausing stops the lifetime runtime counter. The console menu also displays the saved totals.
+- Before returning home, Auto Attack reads the **You got** rewards and any visible league bonus. Two matching reads are required. Retrying Return Home counts the battle once. If the rewards stay unreadable, Harvester records the completed attack and flags the missing loot.
+- Totals are saved locally in `statistics.json` beside the active configuration. Starting a new session or clearing Activity preserves the totals. The image inspector now returns the base and bonus reward rows in `battle_rewards`.
+
+## Troops, heroes, and siege
+
+- **Around the Base** checks that each end of the perimeter is in view and confirms the troop count after each half. This fixes layouts where the camera stayed low and the entire stack could be spent in that view. With 23 troops, the planned split is 12 upper-right and 11 lower-left.
+- The camera now prefers supported outer boundary segments over long rows inside a progress base and adjusts its drag to bring a clipped corner into view.
+- Hero ability clicks are held long enough for the emulator to register them. A card that stays ready can receive up to two retries. A brief grey flash no longer marks the Warden’s ability as spent. The dashboard reports an unconfirmed ability in Activity and continues the battle.
+- Siege selection and ground placement are tracked separately across pauses. Harvester selects the siege card at most once per battle, preventing an accidental second tap from releasing Clan Castle troops. It starts siege deployment after the first hero ability taps, before waiting for ability retries.
+- The Statistics tab uses a three-bar icon. Attack click delay remains in Settings.
+
+## Upgrading and verification
+
+Close the previous dashboard, extract the full **Harvester-1.1.7-windows-x64.zip** into a writable folder, and copy over your `config.json`. If you already have a `statistics.json` from a test build, copy it over too. Old Next coordinates are ignored and removed on the next settings save. Lifetime totals begin with tracked sessions.
+
+The release build passed 94 automated tests. The interactive virtual-desktop integration test was skipped. CPU and DirectML each matched all 48 labeled loot readings across 24 screenshots.
+
+Recorded-frame tests cover upper-side placement, a Warden ability that stays ready, siege deployment during the retry, reward OCR with and without a bonus, and protection against counting a result twice. Windows fixtures exercise click routing and dashboard navigation. The Warden and perimeter fixes were verified by replay. A full live multiplayer battle on the release build remains unverified.
+
 # Harvester 1.1.5
 
 This release includes the fixes from the 1.1.1 and 1.1.2 test builds. Existing configuration files retain their window calibration and settings.

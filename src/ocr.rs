@@ -300,9 +300,15 @@ impl OcrEngine {
         } else {
             (None, None)
         };
+        #[cfg(windows)]
+        let rewards = crate::home::attack::rewards::read(&normalized, |crop| {
+            self.read_verified_number(crop)
+        })?;
+        #[cfg(not(windows))]
+        let rewards: Option<[i64; 3]> = None;
         let progress = imaging::progress_scores(&normalized);
         Ok(
-            serde_json::json!({"width":normalized.width,"height":normalized.height,"boxes":boxes,"gold":pair.map(|v|v[0]),"elixir":pair.map(|v|v[1]),"progress":{"hit":progress.hit(),"cluster":progress.cluster,"blobs":progress.blobs,"group":progress.group,"wall_grid":progress.wall_grid,"reason":progress.reason()}}),
+            serde_json::json!({"battle_rewards":rewards,"width":normalized.width,"height":normalized.height,"boxes":boxes,"gold":pair.map(|v|v[0]),"elixir":pair.map(|v|v[1]),"progress":{"hit":progress.hit(),"cluster":progress.cluster,"blobs":progress.blobs,"group":progress.group,"wall_grid":progress.wall_grid,"reason":progress.reason()}}),
         )
     }
     pub fn benchmark_selected(&mut self, runs: usize) -> Result<f64> {

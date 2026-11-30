@@ -29,10 +29,10 @@ use windows_sys::Win32::{
 mod cancel;
 mod input;
 pub use cancel::ConsoleCancel;
+pub use input::dispatch_held_tap as dispatch_next;
 pub use input::{
-    WindowGesture, calibrate_next, calibrate_window, calibrated_frame_point, dispatch_gesture,
-    dispatch_next, enable_per_monitor_dpi, frame_anchor, game_focused, gesture_target, next_anchor,
-    touch_drag, touch_frame, wait_for_game_click,
+    WindowGesture, dispatch_gesture, dispatch_held_tap, enable_per_monitor_dpi, frame_anchor,
+    game_focused, gesture_target, touch_drag, touch_frame, wait_for_game_click,
 };
 pub mod desktop;
 pub mod fixture;
@@ -255,17 +255,18 @@ impl Drop for WindowCapture {
     }
 }
 
+fn window_class(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    let count = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    String::from_utf16_lossy(&buffer[..count.max(0) as usize])
+}
+
 pub fn click_targets(hwnd: HWND) -> Vec<HWND> {
     let mut found: Vec<(String, HWND)> = Vec::new();
     unsafe extern "system" fn callback(child: HWND, p: isize) -> i32 {
         // SAFETY: p points to the Vec borrowed by click_targets for this synchronous enumeration.
         let found = unsafe { &mut *(p as *mut Vec<(String, HWND)>) };
-        let mut b = [0u16; 256];
-        // SAFETY: b is a writable UTF-16 buffer and its capacity is passed explicitly.
-        let n = unsafe { GetClassNameW(child, b.as_mut_ptr(), b.len() as i32) };
-        if n > 0 {
-            found.push((String::from_utf16_lossy(&b[..n as usize]), child));
-        }
+        found.push((window_class(child), child));
         1
     }
     // SAFETY: callback context remains live until EnumChildWindows returns.
@@ -273,6 +274,11 @@ pub fn click_targets(hwnd: HWND) -> Vec<HWND> {
         EnumChildWindows(hwnd, Some(callback), &mut found as *mut _ as LPARAM);
     }
     let mut out = Vec::new();
+    // Google Play Games can make CROSVM_1 the top-level input receiver.
+    // Its subWin still supplies the render bounds, but can ignore mouse messages.
+    if window_class(hwnd) == "CROSVM_1" {
+        out.push(hwnd);
+    }
     for wanted in ["CROSVM_1", "subWin"] {
         if let Some((_, target)) = found.iter().rev().find(|(name, _)| name == wanted)
             && !out.contains(target)
@@ -280,7 +286,9 @@ pub fn click_targets(hwnd: HWND) -> Vec<HWND> {
             out.push(*target);
         }
     }
-    out.push(hwnd);
+    if !out.contains(&hwnd) {
+        out.push(hwnd);
+    }
     out
 }
 pub fn is_click_target(root: HWND, target: HWND) -> bool {

@@ -466,7 +466,7 @@ fn background_gestures(fixture: &Fixture, unrelated: &Fixture, game: GameWindow)
             && unrelated.state.wheel_delta.get() == 0,
         "Invalid gestures delivered input to a window"
     );
-    // Later click calibration checks use the original full-size child.
+    // Later click position checks use the original full-size child.
     ensure!(
         unsafe {
             SetWindowPos(
@@ -617,12 +617,7 @@ pub fn selftest() -> Result<Value> {
         "Unrelated synthetic HWND accepted"
     );
     checks.push(json!({"id":"reject_stale_unrelated_click_target","pass":true}));
-    // A hidden test window cannot receive global input. Dispatch its legacy screen
-    // calibration once, then verify that the resulting anchor follows a move and resize.
-    let old_origin = super::window_rect(fixture.hwnd)?;
-    let mut cfg = crate::config::Config::default();
-    cfg.record_next([old_origin[0] + 40, old_origin[1] + 50]);
-    let anchor = super::next_anchor(fixture.hwnd, &cfg.regions)?;
+    let anchor = super::frame_anchor(game, [240, 160], [40, 50])?;
     unsafe {
         ShowWindow(
             fixture.hwnd,
@@ -683,7 +678,7 @@ pub fn selftest() -> Result<Value> {
         fixture.state.clicks.get() == before_click + 2
             && fixture.state.last.get() == anchor.at_size([480, 320]).unwrap()
     );
-    checks.push(json!({"id":"background_routing_and_move_resize_calibration","pass":true,"global_input_sent":false}));
+    checks.push(json!({"id":"background_routing_and_move_resize_position","pass":true,"global_input_sent":false}));
     unsafe { ShowWindow(fixture.hwnd, SW_SHOWNOACTIVATE) };
     fixture.state.panel.set(true);
     // SAFETY: Resizes only this offscreen synthetic test window.
@@ -806,6 +801,54 @@ pub fn selftest() -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn crosvm_parent_receives_taps_inside_offset_render_child() -> Result<()> {
+        let fixture = Fixture::new(&Frame::solid(240, 160, [0; 3]), false)?;
+        let windows = click_targets(fixture.hwnd);
+        let (input, render) = (windows[0], windows[1]);
+        assert_eq!(super::super::window_class(input), "CROSVM_1");
+        assert_eq!(super::super::window_class(render), "subWin");
+        // Reproduce the live GPG layout with two windows owned by this fixture.
+        assert_eq!(
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetParent(render, input) },
+            fixture.hwnd
+        );
+        assert_ne!(
+            unsafe {
+                SetWindowPos(
+                    render,
+                    ptr::null_mut(),
+                    15,
+                    20,
+                    180,
+                    120,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            },
+            0
+        );
+        let game = GameWindow::from_hwnd(input).unwrap();
+        let size = [240, 160];
+        let at = [80, 90];
+        assert_eq!(click_targets(input), [input, render]);
+        assert!(gesture_target(game, size, [5, 5]).is_err());
+        let target = gesture_target(game, size, at)?;
+        assert_eq!(target, input);
+        assert!(dispatch_gesture(
+            game,
+            target,
+            size,
+            WindowGesture::Tap(at),
+            || true
+        )?);
+        fixture.pump();
+        assert_eq!(fixture.state.clicks.get(), 1);
+        assert_eq!(fixture.state.last.get(), at);
+        Ok(())
+    }
+
     #[test]
     fn native_fixture_paths() -> anyhow::Result<()> {
         let result = super::selftest()?;
