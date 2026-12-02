@@ -73,6 +73,8 @@ pub enum Action {
     Slider(Field),
     Edit(Field),
     Progress,
+    Replay,
+    OpenReplays,
     AutoAttack,
     AutoWalls,
     Test,
@@ -105,7 +107,7 @@ impl Popup {
     }
 }
 enum Event {
-    Runtime(RuntimeEvent),
+    Runtime(RuntimeEvent, Option<String>),
     TestResult(String),
     Error(String),
 }
@@ -118,6 +120,8 @@ struct Worker {
     thread: JoinHandle<()>,
 }
 pub struct Dashboard {
+    pub(super) recorder: super::replay::Recorder,
+    pub has_replays: bool,
     pub cfg: Config,
     pub statistics: Statistics,
     pub stats_error: Option<String>,
@@ -152,6 +156,8 @@ impl Dashboard {
     pub fn new(cfg: Config, path: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            recorder: Default::default(),
+            has_replays: super::replay::Recorder::folder(&path).is_dir(),
             statistics: Statistics::default(),
             stats_error: None,
             cfg,
@@ -194,6 +200,7 @@ impl Dashboard {
                 self.motion = Motion::new(self.tab);
                 self.status = "Ready".into();
                 self.focused = None;
+                self.recorder.configure(&self.cfg, self.game, &self.path);
             }
         }
     }
@@ -224,9 +231,14 @@ impl Dashboard {
         }
     }
     fn record(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.recorder.listener.activity(&text);
+        self.record_history(text);
+    }
+    fn record_history(&mut self, text: String) {
         let s = self.epoch.elapsed().as_secs();
         self.history
-            .push_front((format!("{:02}:{:02}", s / 60, s % 60), text.into()));
+            .push_front((format!("{:02}:{:02}", s / 60, s % 60), text));
         self.history.truncate(150);
         self.scroll = 0;
         self.dirty = true;
@@ -274,6 +286,7 @@ impl Dashboard {
         }
     }
     pub fn save(&mut self) {
+        self.recorder.configure(&self.cfg, self.game, &self.path);
         if let Err(e) = self.cfg.save(&self.path) {
             self.feedback("Save failed", format!("{e:#}"));
         } else {
@@ -289,6 +302,15 @@ impl Dashboard {
             Field::WallStorage => self.cfg.wall_storage_percent.to_string(),
             Field::Timeout => self.cfg.stable_timeout.to_string(),
             Field::PanelTimeout => self.cfg.panel_timeout.to_string(),
+        }
+    }
+    pub fn open_replays(&mut self) {
+        let folder = super::replay::Recorder::folder(&self.path);
+        if let Err(e) = std::process::Command::new("explorer.exe")
+            .arg(folder)
+            .spawn()
+        {
+            self.record(format!("Could not open replays folder: {e}"));
         }
     }
     pub fn apply_text(&mut self, f: Field, value: &str) -> Result<()> {
@@ -360,6 +382,7 @@ impl Dashboard {
             return Some(game);
         }
         self.game = None;
+        self.recorder.configure(&self.cfg, None, &self.path);
         self.switch_tab(Tab::Settings);
         self.focused = Some(Action::Select(Choice::Window));
         self.feedback(
@@ -490,17 +513,50 @@ impl Dashboard {
         let worker_control = control.clone();
         let stats = StatsStore::beside(&self.path);
         let tx = self.tx.clone();
+        let listener = self.recorder.listener.clone();
+        let enabled = listener.clone();
+        let activity = listener.clone();
         let thread = thread::spawn(move || {
             let work = || -> Result<()> {
                 let mut ocr = OcrEngine::new(cfg.ocr_backend.parse()?)?;
                 if !worker_control.is_stopped() {
                     runtime::run_controlled(&cfg, &mut ocr, &worker_control, game, &stats, |e| {
-                        let _ = tx.send(Event::Runtime(e));
+                        let entry = match &e {
+                            RuntimeEvent::Statistics(_) => None,
+                            RuntimeEvent::Running => Some(
+                                if cfg.auto_attack || cfg.auto_wall_upgrades {
+                                    "Home Village session started"
+                                } else {
+                                    "Searching for a base"
+                                }
+                                .into(),
+                            ),
+                            RuntimeEvent::Step(s)
+                            | RuntimeEvent::Paused(s)
+                            | RuntimeEvent::Match { reason: s, .. } => Some(s.clone()),
+                            RuntimeEvent::Reading { gold, elixir } => Some(format!(
+                                "Gold {}  ·  Elixir {}",
+                                format_number(*gold),
+                                format_number(*elixir)
+                            )),
+                            RuntimeEvent::Skipped { total } => {
+                                Some(format!("Skipped base {total}"))
+                            }
+                            RuntimeEvent::Stopped => Some("Search stopped".into()),
+                        };
+                        if let Some(text) = &entry {
+                            activity.activity(text);
+                        }
+                        let _ = tx.send(Event::Runtime(e, entry));
                     })?;
                 }
                 Ok(())
             };
-            if let Err(e) = work() {
+            if let Err(e) = harvester::diagnostics::observe(
+                move || enabled.enabled(),
+                move |event| listener.observe(event),
+                work,
+            ) {
                 let _ = tx.send(Event::Error(format!("{e:#}")));
             }
         });
@@ -538,55 +594,62 @@ impl Dashboard {
             thread,
         });
     }
-    fn receive(&mut self, e: Event) {
-        match e {
-            Event::Runtime(RuntimeEvent::Statistics(totals)) => {
-                self.statistics = totals;
-                self.stats_error = None;
-                self.dirty = true;
-            }
-            Event::Runtime(RuntimeEvent::Running) => {
-                if self.cfg.auto_attack || self.cfg.auto_wall_upgrades {
-                    self.feedback("Running", "Home Village session started");
-                } else {
-                    self.status = "Searching".into();
-                    self.note.clear();
-                    self.record("Searching for a base");
+    fn receive(&mut self, event: Event) {
+        match event {
+            Event::Runtime(e, entry) => {
+                match e {
+                    RuntimeEvent::Statistics(totals) => {
+                        self.statistics = totals;
+                        self.stats_error = None;
+                    }
+                    RuntimeEvent::Running => {
+                        if self.cfg.auto_attack || self.cfg.auto_wall_upgrades {
+                            self.status = "Running".into();
+                            self.note.clone_from(entry.as_ref().unwrap());
+                        } else {
+                            self.status = "Searching".into();
+                            self.note.clear();
+                        }
+                    }
+                    RuntimeEvent::Paused(reason) => {
+                        self.status = "Paused".into();
+                        self.note = reason;
+                    }
+                    RuntimeEvent::Step(step) => {
+                        self.status = "Running".into();
+                        self.note = step;
+                    }
+                    RuntimeEvent::Reading { gold, elixir } => {
+                        self.gold = Some(gold);
+                        self.elixir = Some(elixir);
+                    }
+                    RuntimeEvent::Skipped { total } => self.skips = total,
+                    RuntimeEvent::Match {
+                        gold,
+                        elixir,
+                        reason,
+                    } => {
+                        self.gold = Some(gold);
+                        self.elixir = Some(elixir);
+                        self.status = "Match found".into();
+                        self.note = reason;
+                    }
+                    RuntimeEvent::Stopped => self.status = "Stopped".into(),
                 }
-            }
-            Event::Runtime(RuntimeEvent::Paused(reason)) => self.feedback("Paused", reason),
-            Event::Runtime(RuntimeEvent::Step(step)) => self.feedback("Running", step),
-            Event::Runtime(RuntimeEvent::Reading { gold, elixir }) => {
-                self.gold = Some(gold);
-                self.elixir = Some(elixir);
-                self.record(format!(
-                    "Gold {}  ·  Elixir {}",
-                    format_number(gold),
-                    format_number(elixir)
-                ));
-            }
-            Event::Runtime(RuntimeEvent::Skipped { total }) => {
-                self.skips = total;
-                self.record(format!("Skipped base {total}"));
-            }
-            Event::Runtime(RuntimeEvent::Match {
-                gold,
-                elixir,
-                reason,
-            }) => {
-                self.gold = Some(gold);
-                self.elixir = Some(elixir);
-                self.feedback("Match found", reason);
-            }
-            Event::Runtime(RuntimeEvent::Stopped) => {
-                self.status = "Stopped".into();
-                self.record("Search stopped");
+                if let Some(entry) = entry {
+                    self.record_history(entry);
+                }
+                self.dirty = true;
             }
             Event::TestResult(s) => self.feedback("Test passed", s),
             Event::Error(s) => self.feedback("Needs attention", s),
         }
     }
     pub fn update(&mut self) {
+        while let Ok(message) = self.recorder.messages.try_recv() {
+            self.has_replays = super::replay::Recorder::folder(&self.path).is_dir();
+            self.record(message);
+        }
         // Join first when finished so the final message cannot arrive after cleanup.
         if self.worker.as_ref().is_some_and(|w| w.thread.is_finished()) {
             let w = self.worker.take().unwrap();

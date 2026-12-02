@@ -1,6 +1,7 @@
 mod app;
 mod motion;
 mod paint;
+mod replay;
 mod view;
 
 use anyhow::{Result, ensure};
@@ -178,7 +179,7 @@ impl Window {
         self.end_edit(false);
         self.model.closing = true;
         self.model.stop();
-        if !self.model.busy() {
+        if !self.model.busy() && !self.model.recorder.exporting() {
             unsafe {
                 DestroyWindow(hwnd);
             }
@@ -205,6 +206,11 @@ impl Window {
             }
             Action::Option(i) => self.model.select(i),
             Action::Edit(f) => self.begin_edit(hwnd, f),
+            Action::Replay => {
+                self.model.cfg.instant_replay = !self.model.cfg.instant_replay;
+                self.model.save();
+            }
+            Action::OpenReplays => self.model.open_replays(),
             Action::Progress | Action::AutoAttack | Action::AutoWalls if self.model.busy() => {}
             Action::Progress => {
                 self.model.cfg.stop_on_progress_base = !self.model.cfg.stop_on_progress_base;
@@ -224,6 +230,7 @@ impl Window {
             Action::Start => self.model.start(),
             Action::Stop => self.model.stop(),
             Action::Clear => {
+                self.model.recorder.listener.clear();
                 self.model.history.clear();
                 self.model.scroll = 0;
             }
@@ -387,7 +394,7 @@ impl Window {
                 if self.timer_ms == FRAME_MS {
                     self.model.dirty = true;
                 }
-                if self.model.closing && !self.model.busy() {
+                if self.model.closing && !self.model.busy() && !self.model.recorder.exporting() {
                     unsafe {
                         DestroyWindow(hwnd);
                     }

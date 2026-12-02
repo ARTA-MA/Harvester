@@ -1,5 +1,7 @@
 pub mod config;
 #[cfg(windows)]
+pub mod diagnostics;
+#[cfg(windows)]
 mod home;
 pub mod imaging;
 pub mod logic;

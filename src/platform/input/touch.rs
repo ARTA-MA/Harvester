@@ -28,7 +28,9 @@ pub fn touch_frame(
     points: &[[i32; 2]],
     active: impl Fn() -> bool,
 ) -> Result<bool> {
-    deliver(game, size, points, None, active)
+    crate::diagnostics::input("touch", "touch", size, points, 0, || {
+        deliver(game, size, points, None, active)
+    })
 }
 
 pub fn touch_drag(
@@ -43,7 +45,9 @@ pub fn touch_drag(
         !duration.is_zero() && duration <= Duration::from_secs(5),
         "Invalid touch drag duration"
     );
-    deliver(game, size, &[from], Some((to, duration)), active)
+    crate::diagnostics::input("drag", "touch", size, &[from, to], 0, || {
+        deliver(game, size, &[from], Some((to, duration)), active)
+    })
 }
 
 fn deliver(

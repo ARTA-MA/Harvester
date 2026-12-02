@@ -218,6 +218,15 @@ impl WindowCapture {
         })
     }
     pub fn frame(&mut self) -> Result<Frame> {
+        let (width, height, bytes) = self.bgra()?;
+        let mut bgr = Vec::with_capacity(width * height * 3);
+        for p in bytes.as_chunks::<4>().0 {
+            bgr.extend_from_slice(&p[..3]);
+        }
+        Frame::new(width, height, bgr)
+    }
+
+    pub fn bgra(&mut self) -> Result<(usize, usize, &[u8])> {
         let rect = window_rect(self.hwnd)?;
         if rect[2] - rect[0] != self.width as i32 || rect[3] - rect[1] != self.height as i32 {
             *self = Self::new(self.hwnd)?;
@@ -231,11 +240,7 @@ impl WindowCapture {
         ensure!(unsafe { GdiFlush() } != 0, "GDI capture flush failed");
         // SAFETY: CreateDIBSection allocated width*height*4 bytes for this object's lifetime.
         let bytes = unsafe { std::slice::from_raw_parts(self.bits, self.width * self.height * 4) };
-        let mut bgr = Vec::with_capacity(self.width * self.height * 3);
-        for p in bytes.as_chunks::<4>().0 {
-            bgr.extend_from_slice(&p[..3]);
-        }
-        Frame::new(self.width, self.height, bgr)
+        Ok((self.width, self.height, bytes))
     }
     pub fn close(self) {}
 }
@@ -259,6 +264,47 @@ fn window_class(hwnd: HWND) -> String {
     let mut buffer = [0u16; 256];
     let count = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
     String::from_utf16_lossy(&buffer[..count.max(0) as usize])
+}
+
+/// Physical pixel bounds of the playable surface within the PrintWindow bitmap.
+pub fn replay_bounds(game: GameWindow) -> Result<([i32; 2], [i32; 4], [i32; 4])> {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::ClientToScreen,
+        UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible},
+    };
+    let root = game.hwnd();
+    let bounds = window_rect(root)?;
+    let client = |hwnd| -> Result<[i32; 4]> {
+        let mut rect = RECT::default();
+        let mut point = POINT::default();
+        ensure!(
+            unsafe { GetClientRect(hwnd, &mut rect) != 0 && ClientToScreen(hwnd, &mut point) != 0 },
+            "Game client unavailable"
+        );
+        Ok([
+            point.x - bounds[0],
+            point.y - bounds[1],
+            rect.right,
+            rect.bottom,
+        ])
+    };
+    let full = client(root)?;
+    let play = click_targets(root)
+        .into_iter()
+        .filter(|&h| h != root && window_class(h) == "subWin" && unsafe { IsWindowVisible(h) != 0 })
+        .filter_map(|h| client(h).ok())
+        .find(|p| {
+            p[2] > 0
+                && p[3] > 0
+                && p[0] >= full[0]
+                && p[1] >= full[1]
+                && p[0] + p[2] <= full[0] + full[2]
+                && p[1] + p[3] <= full[1] + full[3]
+        })
+        .unwrap_or(full);
+    ensure!(play[2] > 0 && play[3] > 0, "Game client is empty");
+    Ok(([bounds[2] - bounds[0], bounds[3] - bounds[1]], full, play))
 }
 
 pub fn click_targets(hwnd: HWND) -> Vec<HWND> {

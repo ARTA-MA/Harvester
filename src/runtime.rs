@@ -168,6 +168,9 @@ impl FlowIo for NativeFlow<'_> {
             Ok(pair) => pair,
             Err(error) => {
                 eprintln!("[ocr] read failed: {error:#}");
+                crate::diagnostics::emit(|| {
+                    crate::diagnostics::Observation::Warning(format!("OCR read failed: {error:#}"))
+                });
                 None
             }
         };
@@ -226,7 +229,9 @@ impl FlowIo for NativeFlow<'_> {
             NextRoute::Touch => platform::touch_frame(game, size, &[point], active),
             NextRoute::Window(target) => {
                 let anchor = platform::frame_anchor(game, size, point)?;
-                platform::dispatch_next(game, target as HWND, anchor, active)
+                crate::diagnostics::input("hold", "window", size, &[point], 0, || {
+                    platform::dispatch_next(game, target as HWND, anchor, active)
+                })
             }
         }
     }
@@ -255,6 +260,7 @@ impl SearchState {
 }
 enum Outcome {
     Continue,
+    Failure(String),
     Pause(String),
     Matched {
         pair: [i64; 2],
@@ -279,13 +285,13 @@ fn inspect_base(
             if let Some(pending) = state.pending.take() {
                 state.confirmed(pending.target, io.now(), report);
             }
-            return Ok(Outcome::Pause(format!(
+            return Ok(Outcome::Failure(format!(
                 "Loot panel did not appear within {} s",
                 cfg.panel_timeout
             )));
         }
         Scan::Unstable => {
-            return Ok(Outcome::Pause(format!(
+            return Ok(Outcome::Failure(format!(
                 "Could not detect stable loot values within {} s",
                 cfg.panel_timeout
             )));
@@ -294,7 +300,7 @@ fn inspect_base(
     if let Some(pending) = state.pending.take() {
         if !saw_clouds && pair == pending.pair {
             if state.retried_next == Some(pair) {
-                return Ok(Outcome::Pause(
+                return Ok(Outcome::Failure(
                     "Next still has no visible effect after retry".into(),
                 ));
             }
@@ -367,7 +373,7 @@ fn inspect_base(
                 return Ok(Outcome::Continue);
             }
             ClickResult::Rejected => {
-                return Ok(Outcome::Pause(
+                return Ok(Outcome::Failure(
                     "Next remained visible on the same opponent after input retries. Resume when the Next button is visible".into(),
                 ));
             }
@@ -469,7 +475,12 @@ fn search(
     } else {
         Some(
             VirtualDesktop::new()
-                .context("Hidden mode could not access Windows virtual desktops")?,
+                .context("Hidden mode could not access Windows virtual desktops")
+                .inspect_err(|e| {
+                    crate::diagnostics::emit(|| {
+                        crate::diagnostics::Observation::Failure(format!("{e:#}"))
+                    })
+                })?,
         )
     };
     let mut placement = vd.as_ref().map(|vd| GameDesktop::new(vd, game));
@@ -478,6 +489,7 @@ fn search(
     let mut state = SearchState::default();
     let mut home = home::Session::new(cfg);
     let mut was_active = false;
+    let mut failure_reported = false;
     let result = (|| -> Result<()> {
         loop {
             if control.is_stopped() {
@@ -499,6 +511,7 @@ fn search(
                 continue;
             }
             if !was_active {
+                failure_reported = false;
                 events(RuntimeEvent::Running);
                 was_active = true;
             }
@@ -522,14 +535,19 @@ fn search(
                 match prepare() {
                     Ok(bound) => target = Some(bound),
                     Err(error) => {
+                        let reason = format!(
+                            "Could not prepare the selected game window ({}): {error:#}",
+                            home::mode(cfg, game)
+                        );
+                        crate::diagnostics::emit(|| {
+                            crate::diagnostics::Observation::Failure(reason.clone())
+                        });
+                        failure_reported = true;
                         control.pause();
                         if let Some(placement) = placement.as_mut() {
                             placement.restore()?;
                         }
-                        events(RuntimeEvent::Paused(format!(
-                            "Could not prepare the selected game window ({}): {error:#}",
-                            home::mode(cfg, game)
-                        )));
+                        events(RuntimeEvent::Paused(reason));
                         was_active = false;
                         platform::beep(500, 400);
                         continue;
@@ -563,6 +581,14 @@ fn search(
                             home::mode(cfg, game)
                         ))
                     }
+                    Ok(Outcome::Failure(reason)) => {
+                        session.interrupted();
+                        Outcome::Failure(format!(
+                            "{} ({}): {reason}",
+                            session.step,
+                            home::mode(cfg, game)
+                        ))
+                    }
                     Err(error) if session.can_retry(&mut io) => {
                         events(RuntimeEvent::Step(format!(
                             "{} / same game state verified; resuming ({error:#})",
@@ -572,7 +598,7 @@ fn search(
                     }
                     Err(error) => {
                         session.interrupted();
-                        Outcome::Pause(format!(
+                        Outcome::Failure(format!(
                             "{} ({}): {error:#}",
                             session.step,
                             home::mode(cfg, game)
@@ -586,15 +612,24 @@ fn search(
             } else {
                 match inspect_base(&mut io, cfg, &mut state, events) {
                     Ok(other) => other,
-                    Err(error) => Outcome::Pause(format!(
+                    Err(error) => Outcome::Failure(format!(
                         "Loot search / read opponent and confirm Next ({}): {error:#}",
                         home::mode(cfg, game)
                     )),
                 }
             };
+            if let Outcome::Failure(reason) = &outcome {
+                if !control.is_active() {
+                    continue;
+                }
+                crate::diagnostics::emit(|| {
+                    crate::diagnostics::Observation::Failure(reason.clone())
+                });
+                failure_reported = true;
+            }
             match outcome {
                 Outcome::Continue => {}
-                Outcome::Pause(reason) => {
+                Outcome::Pause(reason) | Outcome::Failure(reason) => {
                     control.pause();
                     target.take();
                     if let Some(placement) = placement.as_mut() {
@@ -623,6 +658,12 @@ fn search(
         }
         Ok(())
     })();
+    if let Err(error) = &result
+        && !failure_reported
+        && !control.is_stopped()
+    {
+        crate::diagnostics::emit(|| crate::diagnostics::Observation::Failure(format!("{error:#}")));
+    }
     control.stop();
     drop(target);
     let cleanup = placement.as_mut().map_or(Ok(()), GameDesktop::restore);

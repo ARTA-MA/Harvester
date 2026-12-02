@@ -1,3 +1,30 @@
+# Harvester 1.9.0
+
+Released December 2, 2026. [Compare with 1.1.7](https://github.com/ARTA-MA/Harvester/compare/v1.1.7...v1.9.0).
+
+## Gameplay error replays
+
+- The optional Instant Replay setting continuously buffers gameplay after a game window is selected. When automation pauses or stops on a gameplay failure, Harvester saves a ZIP containing a video replay and events log beside the active configuration.
+- The video pairs a clean game view with an input and Activity overlay. The event log records timestamps, input coordinates, the playable window area, settings and the failure reason. Encoding starts only when a failure needs a saved replay.
+- A full Windows FFmpeg build with gfxcapture, libass and H.264 support is required. Windows Graphics Capture can use a hardware encoder when supported; hidden windows use PrintWindow, and software encoding is the fallback.
+
+## Around the Base camera recovery
+
+- Camera movement is registered against stable battlefield landmarks. The deployment map is saved separately for both perimeter views, and Harvester checks that a pan settled in the requested direction before placing troops and support.
+- Added recorded-view coverage for both pan directions and return-to-scout movement.
+
+## Live verification
+
+Issues [#1](https://github.com/ARTA-MA/Harvester/issues/1), [#2](https://github.com/ARTA-MA/Harvester/issues/2), and [#3](https://github.com/ARTA-MA/Harvester/issues/3) remain open: their reported Next retry, wall-upgrade early exit, and progress-base false-positive cases still need live confirmation.
+
+## Build verification
+
+- The release verification passed formatting, compilation checks, Clippy with warnings denied, 98 automated tests, dashboard and platform smoke checks, CPU OCR checks, and DirectML GPU regression with DirectML node execution confirmed.
+- CPU and DirectML each matched all 48 labeled gold and elixir readings across 24 screenshots. The release build reported a stable source tree.
+- The interactive replay integration test passed twice through a synthetic stuck-Next failure and verified saved video dimensions, timeline and input events using the GPU H.264 encoder. The Explorer virtual-desktop integration test remains skipped. A live multiplayer battle remains unverified.
+
+---
+
 # Harvester 1.1.7
 
 Released November 30, 2026. [Compare with 1.1.5](https://github.com/ARTA-MA/Harvester/compare/v1.1.5...v1.1.7).

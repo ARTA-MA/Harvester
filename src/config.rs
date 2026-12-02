@@ -63,6 +63,8 @@ pub struct Config {
     pub wall_storage_percent: u8,
     pub stop_on_progress_base: bool,
     pub stay_visible: bool,
+    #[serde(default)]
+    pub instant_replay: bool,
     pub ocr_backend: String,
     pub window_title: String,
     #[serde(flatten)]
@@ -87,6 +89,7 @@ impl Default for Config {
             wall_storage_percent: 90,
             stop_on_progress_base: true,
             stay_visible: false,
+            instant_replay: false,
             ocr_backend: "auto".into(),
             window_title: String::new(),
             extra: BTreeMap::new(),

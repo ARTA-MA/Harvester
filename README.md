@@ -2,15 +2,15 @@
 
 Harvester is a Windows desktop app for Clash of Clans Home Village in Google Play Games on PC. It reads opponent gold and elixir, skips low-loot bases, and pauses on a match. Two dashboard opt-ins also automate attacks and wall upgrades. The release includes its image templates, fonts, OCR model and inference runtime.
 
-**Windows 11 x64** · [Download the full 1.1.7 ZIP](https://github.com/ARTA-MA/Harvester/releases/download/v1.1.7/Harvester-1.1.7-windows-x64.zip) · [Release notes and EXE](https://github.com/ARTA-MA/Harvester/releases/tag/v1.1.7)
+**Windows 11 x64** · [Download the full 1.9.0 ZIP](https://github.com/ARTA-MA/Harvester/releases/download/v1.9.0/Harvester-1.9.0-windows-x64.zip) · [Release notes and EXE](https://github.com/ARTA-MA/Harvester/releases/tag/v1.9.0)
 
-[Changes since 1.1.5](CHANGELOG.md#harvester-117) · [Compare source changes](https://github.com/ARTA-MA/Harvester/compare/v1.1.5...v1.1.7)
+[Changes since 1.1.7](CHANGELOG.md#harvester-190) · [Compare source changes](https://github.com/ARTA-MA/Harvester/compare/v1.1.7...v1.9.0)
 
-![Harvester 1.1.7 Home dashboard with loot thresholds and attack controls](media/dashboard.png)
+![Harvester Home dashboard with loot thresholds and attack controls](media/dashboard.png)
 
-## Upgrade from 1.1.5
+## Upgrade from 1.1.7
 
-Close Harvester, extract the full ZIP into a writable folder, and copy your previous `config.json` into it. If your previous build saved lifetime totals, copy `statistics.json` too. With a custom config location, the statistics file lives beside that config. The separate EXE needs the model and runtime DLLs from the extracted package.
+Close Harvester, extract the full ZIP into a writable folder, and copy your previous `config.json` into it. Copy `statistics.json` to preserve lifetime totals and the `replays` folder to keep saved clips. With a custom config location, the statistics file lives beside that config. The separate EXE needs the model and runtime DLLs from the extracted package.
 
 You can start as soon as the game window is selected. Harvester finds Next visually. It ignores old `regions.next` and `regions.next_client` settings and removes them the next time it saves. The attack click delay is in **Settings**.
 
@@ -44,6 +44,14 @@ Ctrl+1 through Ctrl+4 select the tabs. Tab and Shift+Tab move keyboard focus. On
 
 **Auto Wall Upgrades.** Set **Wall trigger (% full)** on Home. The default is 90%. When either storage reaches the threshold, Harvester opens **Buildings & Heroes**. It reads the price beside the gold coin or purple elixir drop on each Wall row. If both upgrade buttons are affordable, it uses the currency with the larger balance. It checks the currency and price on the confirmation screen and verifies the debit before counting the upgrade. The session continues until neither resource can pay for an eligible wall. Harvester closes a recognized gem request and tries the other affordable currency. When both options need a busy builder, it leaves the wall round. With both automations enabled, it checks walls before the first attack from Home Village and after each return.
 
+## Gameplay error replays
+
+Turn on **Settings → Instant Replay · last 30 seconds**. The dashboard starts buffering when a game window is selected, including before Start and while paused. A gameplay failure that pauses or stops automation saves a ZIP under `replays` beside your active configuration. A normal match, skip limit, manual stop, or recovered retry keeps the buffer rolling. Turn the switch off to release it.
+
+Use **Activity → Open replays folder** to find the ZIP. Share `replay.mp4` and `events.jsonl` together. The video shows a clean game view, a second view with Harvester’s inputs, and the Activity tab. Green markers indicate delivered inputs and amber markers indicate failed attempts. The log gives clip-relative milliseconds, coordinates in the original window, the playable rectangle, settings and the error. A failure during the first 30 seconds saves the footage available.
+
+The Rust recorder uses a local FFmpeg executable for capture and codecs. Use a full Windows build with `gfxcapture` and libass, such as the tested 8.1.2 build, on PATH or beside Harvester.exe. On Windows, `winget install --id Gyan.FFmpeg -e` installs the full build. Activity identifies the active capture method and encoder. Windows Graphics Capture feeds GPU textures to a hardware encoder when supported. Hidden windows use PrintWindow and can still use hardware encoding. Software encoding is available as a fallback. Encoding the wide, labeled video runs only after a failure.
+
 ## Lifetime statistics
 
 Before returning home, Auto Attack reads the resources under “You got” and any visible league bonus. Two matching readings are required. If the amounts remain unreadable, the attack count still increases and Activity records the missing loot. Totals are stored in `statistics.json` beside your configuration. Active runtime excludes pauses. A retry on the same result counts the battle once. Clearing Activity preserves lifetime totals.
@@ -64,7 +72,7 @@ For example, 465,656 gold under **You got** plus a 288,000 gold league bonus add
 
 ## Known issues under live verification
 
-| Report | What to capture if it happens in 1.1.7 |
+| Report | What to capture if it happens in 1.9.0 |
 | --- | --- |
 | [Wall upgrades end with affordable walls remaining (#2)](https://github.com/ARTA-MA/Harvester/issues/2) | One successful upgrade with a free builder, the next wall price, both balances and the final Activity entry. |
 | [Next stays on the same opponent (#1)](https://github.com/ARTA-MA/Harvester/issues/1) | The first successful skip, the next opponent, window focus and the Activity entry after the retry. Ordinary Alt+Tab and in-game clicks have been confirmed by the reporter. |
@@ -108,7 +116,7 @@ The default Cargo build writes `target/release/harvester.exe`. For a standalone 
 ```powershell
 .\scripts\verify-core.ps1 -Gpu
 .\scripts\package-release.ps1
-.\scripts\verify-package.ps1 -Package .\dist\Harvester-1.1.7-windows-x64.zip -Gpu
+.\scripts\verify-package.ps1 -Package .\dist\Harvester-1.9.0-windows-x64.zip -Gpu
 ```
 
 Omit `-Gpu` on a CPU-only machine. Pass the core run's `result.json` to the packager via `-CoreReport` to bind the package to that tested executable and source. The packager writes an extracted folder, deterministic ZIP and SHA-256 sidecar under `dist`. Verification checks the extracted files, embedded fonts, command-line entry points and dashboard. It compares the packaged OCR readings directly with the reference labels and records GPU provider events when requested. Machine-local evidence goes in the ignored `verification` directory.

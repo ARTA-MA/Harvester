@@ -6,7 +6,9 @@ use crate::imaging::{Frame, resize_area};
 use anyhow::{Context, Result, bail, ensure};
 use std::time::Duration;
 
+mod deployment;
 mod registration;
+pub(in crate::home::attack) use deployment::BattleMap;
 use registration::translation;
 #[cfg(test)]
 mod tests;
@@ -66,53 +68,53 @@ const SE: usize = 2;
 const SW: usize = 3;
 const TOTEM_INSET: f64 = 0.36;
 
-struct Route {
+fn settled_pan(
+    io: &mut impl HomeIo,
     half: Half,
-    inward: bool,
-    world: Vec<Point>,
-}
-
-impl Route {
-    fn project(&self, offset: Point) -> Result<Vec<Point>> {
-        self.world
-            .iter()
-            .map(|p| {
-                let at = [p[0] + offset[0], p[1] + offset[1]];
-                ensure!(
-                    clear_of_hud(at),
-                    "Scouted placement is outside the visible battlefield"
-                );
-                Ok(at)
-            })
-            .collect()
-    }
-
-    fn visible_points(&self, offset: Point) -> Result<Vec<Point>> {
-        if let Ok(all) = self.project(offset) {
-            return Ok(all);
+    travel: Point,
+    start: Point,
+    locate: impl Fn(&Frame) -> Result<Point>,
+) -> Result<(Frame, Frame, Point)> {
+    let step = match half {
+        Half::UpperRight => "Around the Base / pan to upper-right",
+        Half::LowerLeft => "Around the Base / pan to lower-left",
+    };
+    let from = [0.5, 0.46];
+    let to = [from[0] + travel[0], from[1] + travel[1]];
+    io.step(step);
+    io.drag(from, to, Duration::from_millis(120))?;
+    let mut previous = None;
+    for _ in 0..18 {
+        io.wait(Duration::from_millis(35))?;
+        let frame = io.frame()?;
+        if !battle_hud(&frame) {
+            previous = None;
+            continue;
         }
-        let visible: Vec<_> = self
-            .world
-            .iter()
-            .filter_map(|p| {
-                let at = [p[0] + offset[0], p[1] + offset[1]];
-                clear_of_hud(at).then_some(at)
-            })
-            .collect();
-        // Preserve enough of the original scouted half to distribute the wave.
-        // Reuse only those verified sites that project clear of the HUD.
+        let now = thumbnail(&frame);
+        let still = previous
+            .as_ref()
+            .is_some_and(|last| registration::stationary(last, &now));
+        previous = Some(now.clone());
+        if !still {
+            continue;
+        }
+        let Ok(offset) = locate(&now) else {
+            continue;
+        };
+        let delta = [offset[0] - start[0], offset[1] - start[1]];
         ensure!(
-            visible.len() >= self.world.len().div_ceil(2).max(1),
-            "Too little of the scouted perimeter is visible"
+            (0..2)
+                .all(|axis| travel[axis].abs() < 0.01
+                    || delta[axis] * travel[axis].signum() >= -0.014),
+            "The map moved opposite to the requested camera drag"
         );
-        Ok((0..self.world.len())
-            .map(|i| visible[i * visible.len() / self.world.len()])
-            .collect())
+        return Ok((frame, now, offset));
     }
+    bail!("The requested camera drag did not produce a settled, registered battlefield")
 }
 
 pub(in crate::home::attack) struct Perimeter {
-    routes: Vec<Route>,
     sites: [Vec<Site>; 4],
     slope: f64,
     offset: Point,
@@ -140,7 +142,6 @@ impl Perimeter {
 
     fn survey(frame: &Frame) -> Self {
         let mut map = Self {
-            routes: Vec::new(),
             sites: Default::default(),
             slope: 0.75 * frame.width as f64 / frame.height as f64,
             offset: [0., 0.],
@@ -262,45 +263,19 @@ impl Perimeter {
     }
 
     fn pan(&mut self, io: &mut impl HomeIo, half: Half) -> Result<(Frame, bool)> {
-        let step = match half {
-            Half::UpperRight => "Around the Base / pan to upper-right",
-            Half::LowerLeft => "Around the Base / pan to lower-left",
-        };
-        let travel = self.pan_delta(half);
-        let from = [0.5, 0.46];
-        let to = [from[0] + travel[0], from[1] + travel[1]];
-        io.step(step);
-        io.drag(from, to, Duration::from_millis(120))?;
-        let mut previous = None;
-        for _ in 0..18 {
-            io.wait(Duration::from_millis(35))?;
-            let frame = io.frame()?;
-            if !battle_hud(&frame) {
-                previous = None;
-                continue;
-            }
-            let now = thumbnail(&frame);
-            let still = previous
-                .as_ref()
-                .is_some_and(|last| registration::stationary(last, &now));
-            previous = Some(now.clone());
-            if !still {
-                continue;
-            }
-            let Ok(delta) = translation(&self.reference, &now) else {
-                continue;
-            };
-            ensure!(
-                (0..2).all(|axis| travel[axis].abs() < 0.01
-                    || delta[axis] * travel[axis].signum() >= -0.014),
-                "The map moved opposite to the requested camera drag"
-            );
-            self.offset = [self.offset[0] + delta[0], self.offset[1] + delta[1]];
-            self.reference = now;
-            self.record(&frame);
-            return Ok((frame, delta[0].abs() + delta[1].abs() > 0.018));
-        }
-        bail!("The requested camera drag did not produce a settled, registered battlefield")
+        let start = self.offset;
+        let (frame, reference, offset) =
+            settled_pan(io, half, self.pan_delta(half), start, |now| {
+                let delta = translation(&self.reference, now)?;
+                Ok([start[0] + delta[0], start[1] + delta[1]])
+            })?;
+        self.offset = offset;
+        self.reference = reference;
+        self.record(&frame);
+        Ok((
+            frame,
+            (offset[0] - start[0]).abs() + (offset[1] - start[1]).abs() > 0.018,
+        ))
     }
 
     fn corner_on_screen(&self, offset: Point, half: Half) -> Option<Point> {
@@ -345,12 +320,6 @@ impl Perimeter {
             (0.025..0.975).contains(&x) && (0.055..0.81).contains(&y),
             "The {half:?} end of the deployment perimeter is outside the playable view"
         );
-        if self.routes.iter().any(|route| route.half == half) {
-            for route in self.routes.iter().filter(|r| r.half == half) {
-                route.visible_points(offset)?;
-            }
-            return Ok(());
-        }
         self.points(frame, half, 6, false)
             .context("Scouting the troop line")?;
         self.points(frame, half, 6, true)
@@ -422,35 +391,6 @@ impl Perimeter {
         bail!("The requested half of the perimeter could not be verified after four camera drags")
     }
 
-    pub(in crate::home::attack) fn remember(
-        &mut self,
-        frame: &Frame,
-        half: Half,
-        count: usize,
-        inward: bool,
-    ) -> Result<()> {
-        if count == 0
-            || self
-                .routes
-                .iter()
-                .any(|r| r.half == half && r.inward == inward && r.world.len() == count)
-        {
-            return Ok(());
-        }
-        let offset = self.frame_offset(frame)?;
-        let world = self
-            .points(frame, half, count, inward)?
-            .into_iter()
-            .map(|p| [p[0] - offset[0], p[1] - offset[1]])
-            .collect();
-        self.routes.push(Route {
-            half,
-            inward,
-            world,
-        });
-        Ok(())
-    }
-
     pub(in crate::home::attack) fn points(
         &self,
         frame: &Frame,
@@ -460,13 +400,6 @@ impl Perimeter {
     ) -> Result<Vec<Point>> {
         if count == 0 {
             return Ok(Vec::new());
-        }
-        if let Some(route) = self
-            .routes
-            .iter()
-            .find(|r| r.half == half && r.inward == inward && r.world.len() == count)
-        {
-            return route.visible_points(self.frame_offset(frame)?);
         }
         let levels = self
             .levels()

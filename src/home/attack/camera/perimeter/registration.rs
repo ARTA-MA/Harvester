@@ -85,22 +85,16 @@ pub(super) fn translation(before: &Frame, after: &Frame) -> Result<Point> {
     }
     let mut candidates = Vec::new();
     let mut best = (f64::INFINITY, 0, 0);
-    for dx in (-80..=80).step_by(2) {
-        for dy in (-54..=54).step_by(2) {
+    // A fast drag can coast nearly half a view. Textured landmarks can
+    // match at an odd displacement even when both adjacent pixels score poorly.
+    let vertical_limit = after.height as i32 / 2;
+    for dx in -81..=81 {
+        for dy in -vertical_limit..=vertical_limit {
             let cost = difference(&samples, after, dx, dy);
             if cost < best.0 {
                 best = (cost, dx, dy)
             }
             candidates.push((cost, dx, dy));
-        }
-    }
-    let (_, x, y) = best;
-    for dx in x - 1..=x + 1 {
-        for dy in y - 1..=y + 1 {
-            let cost = difference(&samples, after, dx, dy);
-            if cost < best.0 {
-                best = (cost, dx, dy)
-            }
         }
     }
     let alternate = candidates

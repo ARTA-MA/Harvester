@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use std::time::Duration;
 
 mod perimeter;
-pub(super) use perimeter::{Half, Perimeter};
+pub(super) use perimeter::{BattleMap, Half, Perimeter};
 
 fn rgb(frame: &Frame, x: usize, y: usize) -> [i16; 3] {
     let i = (y * frame.width + x) * 3;

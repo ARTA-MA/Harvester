@@ -157,6 +157,26 @@ pub fn dispatch_gesture(
     gesture: WindowGesture,
     active: impl Fn() -> bool,
 ) -> Result<bool> {
+    let dispatch = || dispatch_window_gesture(game, target, frame_size, gesture, active);
+    use crate::diagnostics::input;
+    match gesture {
+        WindowGesture::Tap(at) => input("tap", "window", frame_size, &[at], 0, dispatch),
+        WindowGesture::Drag { from, to, .. } => {
+            input("drag", "window", frame_size, &[from, to], 0, dispatch)
+        }
+        WindowGesture::Zoom { at, notches } => {
+            input("zoom", "window", frame_size, &[at], notches, dispatch)
+        }
+    }
+}
+
+fn dispatch_window_gesture(
+    game: GameWindow,
+    target: HWND,
+    frame_size: [usize; 2],
+    gesture: WindowGesture,
+    active: impl Fn() -> bool,
+) -> Result<bool> {
     if !active() {
         return Ok(false);
     }

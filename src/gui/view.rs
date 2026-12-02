@@ -134,13 +134,14 @@ impl View {
         );
         let r = R::new(row.x + row.w - 42., row.y + (row.h - 16.) / 2., 30., 16.);
         self.fill(r, 8., if on { TEAL } else { INSET });
-        self.border(r, 8., if m.busy() { DIM } else { CYAN }, 1.);
+        let enabled = !m.busy() || action == Action::Replay;
+        self.border(r, 8., if enabled { CYAN } else { DIM }, 1.);
         self.fill(
             R::new(r.x + if on { 16. } else { 3. }, r.y + 2.5, 11., 11.),
             5.5,
             if on { 0xff131819 } else { TEAL },
         );
-        if !m.busy() {
+        if enabled {
             self.hitbox(row, action);
         }
     }
@@ -406,6 +407,13 @@ impl View {
         self.hitbox(R::new(30., 524., W - 60., 19.), Action::Tab(Tab::Activity));
     }
     fn settings(&mut self, m: &Dashboard) {
+        self.toggle(
+            m,
+            R::new(31., 195., W - 62., 26.),
+            "Instant Replay · last 30 seconds",
+            m.cfg.instant_replay,
+            Action::Replay,
+        );
         self.text(
             R::new(34., 139., 102., 26.),
             "Game window",
@@ -582,6 +590,16 @@ impl View {
         }
     }
     fn activity(&mut self, m: &Dashboard) {
+        if m.has_replays {
+            self.button(
+                m,
+                R::new(W - 242., 139., 132., 26.),
+                "Open replays folder",
+                Action::OpenReplays,
+                false,
+                true,
+            );
+        }
         self.text(
             R::new(32., 140., 200., 28.),
             "SESSION ACTIVITY",

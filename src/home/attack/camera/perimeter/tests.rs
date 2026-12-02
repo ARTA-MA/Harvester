@@ -1,6 +1,130 @@
 use super::*;
 use std::path::Path;
 
+struct RecordedPan {
+    frames: std::collections::VecDeque<Frame>,
+    drags: Vec<Point>,
+}
+
+impl HomeIo for RecordedPan {
+    fn frame(&mut self) -> Result<Frame> {
+        self.frames
+            .pop_front()
+            .context("Unexpected capture after the recorded pan")
+    }
+    fn drag(&mut self, from: Point, to: Point, _: Duration) -> Result<()> {
+        self.drags.push([to[0] - from[0], to[1] - from[1]]);
+        Ok(())
+    }
+    fn wait(&mut self, _: Duration) -> Result<()> {
+        Ok(())
+    }
+    fn step(&mut self, _: &'static str) {}
+    fn tap(&mut self, _: Point) -> Result<()> {
+        unreachable!()
+    }
+    fn zoom(&mut self, _: Point, _: i16) -> Result<()> {
+        unreachable!()
+    }
+    fn number(&mut self, _: &Frame) -> Result<Option<i64>> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn battle_uses_the_scouted_sites_after_return_and_resume() -> Result<()> {
+    // Replay 1796073723730. The first return reached the original lower view;
+    // the next three drags in the log all targeted the same camera limit.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/home/attack/return-pan");
+    let read = |name: &str| {
+        Frame::load(&root.join(format!("{name}.png")))
+            .unwrap()
+            .normalize()
+    };
+    let [start, lower, upper, battle_upper, returning, battle_lower] = [
+        "start",
+        "scout-lower",
+        "scout-upper",
+        "battle-upper",
+        "returning",
+        "battle-lower",
+    ]
+    .map(read);
+    let mut io = RecordedPan {
+        frames: [
+            lower.clone(),
+            lower,
+            upper.clone(),
+            upper,
+            returning.clone(),
+            battle_lower.clone(),
+            battle_lower.clone(),
+        ]
+        .into(),
+        drags: Vec::new(),
+    };
+    let mut survey = Perimeter::survey(&start);
+    let lower = survey.position(&mut io, Half::LowerLeft, start)?;
+    let lower_sites = survey.points(&lower, Half::LowerLeft, 11, false)?;
+    let lower_plan = survey.save_half(
+        &lower,
+        Half::LowerLeft,
+        &[(11, false), (24, true), (5, false)],
+    )?;
+    let upper = survey.position(&mut io, Half::UpperRight, lower)?;
+    let upper_plan = survey.save_half(
+        &upper,
+        Half::UpperRight,
+        &[(12, false), (24, true), (5, false)],
+    )?;
+    assert_eq!(io.drags.len(), 2);
+    let mut battle = BattleMap::new(lower_plan, upper_plan);
+    {
+        // Holding the 27.93s view reproduces the old corner veto. The complete
+        // inward spell route is already visible at that camera position.
+        let error = survey
+            .half_visible(&returning, Half::LowerLeft)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("outside the playable view"),
+            "{error}"
+        );
+        let spells = battle.position(&mut io, Half::LowerLeft, returning, &[(24, true)])?;
+        assert_eq!(battle.points(&spells, Half::LowerLeft, 24, true)?.len(), 24);
+        assert_eq!(io.drags.len(), 2);
+    }
+    // A dropped input still showing the opposite view cannot authorize the lower wave.
+    let mut stuck = RecordedPan {
+        frames: [battle_upper.clone(), battle_upper.clone()].into(),
+        drags: Vec::new(),
+    };
+    assert!(
+        battle
+            .position(
+                &mut stuck,
+                Half::LowerLeft,
+                battle_upper.clone(),
+                &[(11, false)]
+            )
+            .is_err()
+    );
+    let blank = Frame::solid(battle_upper.width, battle_upper.height, [0; 3]);
+    assert!(battle.points(&blank, Half::LowerLeft, 11, false).is_err());
+    let arrived = battle.position(&mut io, Half::LowerLeft, battle_upper, &[(11, false)])?;
+    assert_eq!(io.drags.len(), 3);
+    assert!(io.drags[2][1] < 0.);
+    let resumed = battle.position(&mut io, Half::LowerLeft, arrived, &[(11, false)])?;
+    assert_eq!(io.drags.len(), 3, "unnecessary drag after resume");
+    let actual = battle.points(&resumed, Half::LowerLeft, 11, false)?;
+    assert_eq!(actual.len(), 11);
+    for (p, expected) in actual.into_iter().zip(lower_sites) {
+        assert!(clear_of_hud(p));
+        assert!((p[0] - expected[0]).abs() <= 1. / 256.);
+        assert!((p[1] - expected[1]).abs() <= 1. / 144.);
+    }
+    Ok(())
+}
+
 fn paving() -> Frame {
     Frame::load(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/home/attack/around-paving.png"),
@@ -52,10 +176,14 @@ fn six_sections_split_an_odd_army_and_place_spells_in_front() {
 #[test]
 fn scouted_route_survives_troops_covering_its_ground() {
     let frame = paving();
-    let mut map = Perimeter::survey(&frame);
+    let map = Perimeter::survey(&frame);
     let half = Half::UpperRight;
     let route = map.points(&frame, half, 12, false).unwrap();
-    map.remember(&frame, half, 12, false).unwrap();
+    let lower = map
+        .save_half(&frame, Half::LowerLeft, &[(11, false)])
+        .unwrap();
+    let upper = map.save_half(&frame, half, &[(12, false)]).unwrap();
+    let map = BattleMap::new(lower, upper);
     let mut deployed = frame;
     for &[x, y] in &route {
         let cx = (x * deployed.width as f64).round() as usize;
@@ -68,7 +196,6 @@ fn scouted_route_survives_troops_covering_its_ground() {
         }
     }
     assert_eq!(map.points(&deployed, half, 12, false).unwrap(), route);
-    assert!(map.routes[0].project([1., 0.]).is_err());
 }
 
 #[test]
@@ -80,7 +207,7 @@ fn camera_registration_measures_both_pan_directions_and_rejects_blank_views() {
         )
         .unwrap(),
     );
-    for (dx, dy) in [(-28_i32, 17_i32), (32, -21)] {
+    for (dx, dy) in [(-28_i32, 17_i32), (32, -21), (-3, -57)] {
         let mut shifted = Frame::solid(original.width, original.height, [0; 3]);
         for y in 0..original.height as i32 {
             for x in 0..original.width as i32 {
@@ -105,6 +232,18 @@ fn camera_registration_measures_both_pan_directions_and_rejects_blank_views() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn registers_the_return_pan_after_the_first_troop_wave() {
+    // Clean game views at 27.33s and 29.90s in replay 1796072073528.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/home/attack");
+    let upper = Frame::load(&root.join("battle-pan-upper.png")).unwrap();
+    let lower = Frame::load(&root.join("battle-pan-lower.png")).unwrap();
+    for (before, after, dy) in [(&upper, &lower, -55.), (&lower, &upper, 55.)] {
+        let offset = translation(before, after).unwrap();
+        assert_eq!(offset, [0., dy / after.height as f64]);
+    }
 }
 
 #[test]

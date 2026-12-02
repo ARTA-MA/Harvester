@@ -15,6 +15,7 @@
   "wall_storage_percent": 90,
   "stop_on_progress_base": true,
   "stay_visible": true,
+  "instant_replay": false,
   "ocr_backend": "auto",
   "window_title": ""
 }

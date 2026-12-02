@@ -1,6 +1,6 @@
 use super::{
     AttackSession, BattleView, HomeIo, battle_view,
-    camera::{Half, Perimeter},
+    camera::{BattleMap, Half, Perimeter},
     return_button, return_to_village, support, troops, until, wait_for_results,
 };
 use crate::imaging::Frame;
@@ -24,10 +24,21 @@ struct Stack {
     first: usize,
 }
 
+fn troop_routes(army: &[Stack], half: Half) -> Vec<(usize, bool)> {
+    army.iter()
+        .map(|stack| match half {
+            Half::UpperRight => stack.first,
+            Half::LowerLeft => stack.card.count - stack.first,
+        })
+        .filter(|&n| n > 0)
+        .map(|n| (n, false))
+        .collect()
+}
+
 #[derive(Default)]
 pub(super) struct Around {
     phase: Phase,
-    map: Option<Perimeter>,
+    map: Option<BattleMap>,
     army: Vec<Stack>,
 }
 
@@ -85,23 +96,18 @@ pub(crate) fn deploy_around_and_return(
         session.verify_opponent(&frame)?;
         // Record both halves while the scouting boundary and exterior terrain
         // are visible. Later troop effects can cover the original ground.
-        for half in [Half::LowerLeft, Half::UpperRight] {
-            if map.half_visible(&frame, half).is_err() {
-                frame = map.position(io, half, frame)?;
-                session.verify_opponent(&frame)?;
-            }
-            for stack in &session.around.army {
-                let count = if half == Half::UpperRight {
-                    stack.first
-                } else {
-                    stack.card.count - stack.first
-                };
-                map.remember(&frame, half, count, false)?;
-            }
-            map.remember(&frame, half, 24, true)?;
-            map.remember(&frame, half, 5, false)?;
-        }
-        session.around.map = Some(map);
+        let mut scout = |half, frame| -> Result<_> {
+            let view = map.position(io, half, frame)?;
+            session.verify_opponent(&view)?;
+            let mut requests = troop_routes(&session.around.army, half);
+            requests.extend([(24, true), (5, false)]);
+            let saved = map.save_half(&view, half, &requests)?;
+            Ok((view, saved))
+        };
+        let (view, lower) = scout(Half::LowerLeft, frame)?;
+        let (view, upper) = scout(Half::UpperRight, view)?;
+        frame = view;
+        session.around.map = Some(BattleMap::new(lower, upper));
     }
     loop {
         let phase = session.around.phase;
@@ -166,13 +172,14 @@ fn position(
     session: &mut AttackSession,
     half: Half,
     frame: Frame,
+    requests: &[(usize, bool)],
 ) -> Result<Frame> {
     let view = session
         .around
         .map
         .as_mut()
         .context("Missing perimeter map")?
-        .position(io, half, frame)?;
+        .position(io, half, frame, requests)?;
     session.verify_opponent(&view)?;
     Ok(view)
 }
@@ -184,8 +191,8 @@ fn support_phase(
     spell: bool,
     frame: Frame,
 ) -> Result<Option<Frame>> {
-    let f = position(io, session, half, frame)?;
     let count = if spell { 24 } else { 5 };
+    let f = position(io, session, half, frame, &[(count, spell)])?;
     let map = session
         .around
         .map
@@ -210,7 +217,8 @@ fn deploy_half(
     half: Half,
     frame: Frame,
 ) -> Result<Option<Frame>> {
-    let mut current = position(io, session, half, frame)?;
+    let routes = troop_routes(&session.around.army, half);
+    let mut current = position(io, session, half, frame, &routes)?;
     io.step(match half {
         Half::UpperRight => "Around the Base / deploy upper-right half of troop stacks",
         Half::LowerLeft => "Around the Base / deploy lower-left half of troop stacks",

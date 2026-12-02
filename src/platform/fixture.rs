@@ -52,6 +52,7 @@ struct State {
     wheel_delta: Cell<i32>,
     wheel_point: Cell<[i32; 2]>,
     interactive: bool,
+    stuck_next: bool,
     draws: Cell<usize>,
     last_lines: Cell<i32>,
 }
@@ -138,7 +139,9 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
                         (l as u16 as i16) as i32,
                         ((l as u32 >> 16) as u16 as i16) as i32,
                     ]);
-                    state.panel.set(!state.panel.get());
+                    if !state.stuck_next {
+                        state.panel.set(!state.panel.get());
+                    }
                     unsafe {
                         InvalidateRect(h, ptr::null(), 0);
                     }
@@ -209,6 +212,7 @@ impl Fixture {
             wheel_delta: Cell::new(0),
             wheel_point: Cell::new([0; 2]),
             interactive,
+            stuck_next: interactive && std::env::var_os("COC_FIXTURE_STUCK_NEXT").is_some(),
             draws: Cell::new(0),
             last_lines: Cell::new(0),
         });

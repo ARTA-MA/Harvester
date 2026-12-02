@@ -144,7 +144,9 @@ impl HomeIo for NativeHome<'_, '_> {
         let target = platform::gesture_target(game, size, at)?;
         let anchor = platform::frame_anchor(game, size, at)?;
         ensure!(
-            platform::dispatch_held_tap(game, target, anchor, || self.io.control.is_active())?,
+            crate::diagnostics::input("hold", "window", size, &[at], 0, || {
+                platform::dispatch_held_tap(game, target, anchor, || self.io.control.is_active())
+            })?,
             "Hero ability input was interrupted"
         );
         self.last_press = Some(Instant::now());

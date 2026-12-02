@@ -3,6 +3,7 @@
 /verification/
 /config.json
 /statistics.json
+/replays/
 /statistics.lock
 /statistics.tmp
 /.env
