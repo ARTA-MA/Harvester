@@ -62,10 +62,9 @@ function New-ReleaseFiles([string]$Destination, [string]$archive, [string]$check
     Copy-Payload (Join-Path $root 'media/statistics.png') 'media/statistics.png'
     Copy-Payload (Join-Path $root 'media/scouting-session.png') 'media/scouting-session.png'
     foreach ($name in @('README.md','CHANGELOG.md','LICENSE')) { Copy-Payload (Join-Path $root $name) $name }
-    foreach ($folder in @('assets/models','assets/selftest','tests/fixtures/screenshots')) {
+    foreach ($folder in @('assets/models','assets/selftest')) {
         Get-ChildItem -LiteralPath (Join-Path $root $folder) -File | Sort-Object Name | ForEach-Object { Copy-Payload $_.FullName (Join-Path $folder $_.Name) }
     }
-    Copy-Payload (Join-Path $root 'tests/fixtures/ground_truth.csv') 'tests/fixtures/ground_truth.csv'
     foreach ($name in @('onnxruntime.dll','onnxruntime_providers_shared.dll','LICENSE','ThirdPartyNotices.txt')) {
         Copy-Payload (Join-Path $root "assets/runtime/$name") "assets/runtime/$name"
     }

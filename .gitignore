@@ -16,3 +16,4 @@
 *.user
 Thumbs.db
 Desktop.ini
+/tests/fixtures/screenshots/

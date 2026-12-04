@@ -10,6 +10,12 @@ pub fn package_root() -> Option<PathBuf> {
 }
 
 pub fn asset_candidates(relative: &str) -> Vec<PathBuf> {
+    // Developers can supply private screenshots when running fixture diagnostics.
+    if let Some(file) = relative.strip_prefix("tests/fixtures/")
+        && let Some(root) = std::env::var_os("HARVESTER_TEST_FIXTURES")
+    {
+        return vec![PathBuf::from(root).join(file)];
+    }
     if let Some(root) = package_root() {
         return vec![root.join(relative)];
     }

@@ -91,7 +91,7 @@ Run console commands from the release folder. To keep an interactive PowerShell 
 | `.\Harvester.exe --menu` | Open the interactive text menu. Option 2 displays lifetime statistics. |
 | `.\Harvester.exe --run` | Open the console runner, initially paused for F6. |
 | `.\Harvester.exe --selftest --backend cpu` | Read three synthetic loot samples and benchmark initialized backends. |
-| `.\Harvester.exe --regression --backend auto` | Compare all 48 labeled loot values from the 24 supplied screenshots. |
+| `.\Harvester.exe --regression --backend auto` | Compare all 48 labeled loot values from the 24 privately supplied screenshots. |
 | `.\Harvester.exe --inspect-image "capture.png" --backend cpu` | Print scouting readings and progress scores as JSON. On a recognized result, `battle_rewards.base` and optional `bonus` list gold, elixir and dark elixir in that order. |
 | `.\Harvester.exe --platform-selftest` | Exercise Windows capture, click routing, hotkeys and desktop enumeration using owned windows. |
 | `.\Harvester.exe --fixture-window` | Open a synthetic search window for testing. |
@@ -125,7 +125,7 @@ The Rust suite covers settings compatibility, four-way OCR voting, 14 bit-exact 
 
 ## Source and acknowledgments
 
-The Rust source is distributed under the [MIT license](LICENSE). The app uses native Windows capture, input, virtual desktop and graphics APIs. It requires no Python or OpenCV installation. The 24 screenshots and the synthetic input fixtures accompany the original application's regression suite.
+The Rust source is distributed under the [MIT license](LICENSE). The app uses native Windows capture, input, virtual desktop and graphics APIs. It requires no Python or OpenCV installation. Full game screenshots are private developer fixtures. Normal gameplay and the CPU self-test work without them. To run screenshot-based developer checks, supply the original labeled captures privately in `tests/fixtures/screenshots`. For a packaged executable, set `HARVESTER_TEST_FIXTURES` to the private fixture directory containing `ground_truth.csv` and `screenshots`.
 
 - **OCR model.** The supplied PaddleOCR PP-OCRv3 recognition model retains its embedded character dictionary. Its SHA-256 is `897a3ededb38fee0dae2c1ccee38241f37df202c9509e3abca02e9217c5ee615`. Its original conversion history was not recorded. The upstream license text is in `notices/paddleocr/LICENSE`.
 - **Inference runtime.** The two x64 Microsoft ONNX Runtime DirectML 1.24.4 DLLs use C API 24. Their original license and full third-party notices accompany them in `assets/runtime`. CPU inference works without loading DirectML on the tested host.

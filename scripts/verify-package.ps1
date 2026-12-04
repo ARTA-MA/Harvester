@@ -4,6 +4,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $Package = (Resolve-Path -LiteralPath $Package).Path
 $out = Join-Path $root ('verification/package-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+$priorFixtures = $env:HARVESTER_TEST_FIXTURES
 $archiveEvidence = $null
 if (Test-Path -LiteralPath $Package -PathType Leaf) {
     if ([IO.Path]::GetExtension($Package) -ine '.zip') { throw "Expected a release ZIP or package directory: $Package" }
@@ -32,6 +33,7 @@ foreach ($file in $manifest.files) {
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $file.sha256 -or (Get-Item -LiteralPath $path).Length -ne $file.bytes) { throw "Package hash/size mismatch: $($file.path)" }
 }
 if (Get-ChildItem -LiteralPath $Package -File -Recurse | Where-Object { $_.Name -ieq 'DirectML.dll' -or $_.Extension -in @('.py','.pyc','.pyd') }) { throw 'Package contains unresolved DirectML or Python binaries/source' }
+if ($actualPaths -match '^tests/') { throw 'Private test fixtures found in release package' }
 $checks = @()
 if (-not $ExpectedLabels) { $ExpectedLabels = Join-Path $root 'tests/fixtures/ground_truth.csv' }
 $ExpectedLabels = (Resolve-Path -LiteralPath $ExpectedLabels).Path
@@ -154,6 +156,7 @@ try {
         & (Join-Path $PSScriptRoot 'verify-gui.ps1') -Executable $exe -ConfigTemplate (Join-Path $Package 'config.json') -OutputDirectory $dashboard
         $checks += [ordered]@{name='dashboard'; exit_code=0; expected_exit=0; report=(Join-Path $dashboard 'result.json')}
     }
+    $env:HARVESTER_TEST_FIXTURES = Join-Path $root 'tests/fixtures'
     Run-Check 'invalid-backend' @('--selftest','--backend','not-a-backend') 2
     Run-Check 'unknown-option' @('--unknown-option') 2
     Run-Check 'platform-selftest' @('--platform-selftest')
@@ -196,6 +199,7 @@ try {
     $providerReports | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'provider-events.json') -Encoding UTF8
     $passed = $true
 } finally {
+    $env:HARVESTER_TEST_FIXTURES = $priorFixtures
     Get-ChildItem Env: | Where-Object { $_.Name -match '^(COC_|ORT_|PYTHON)' -or $_.Name -in @('PATH','VIRTUAL_ENV') } | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
     foreach ($name in $oldEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name,$oldEnvironment[$name],'Process') }
     $systemDll=Join-Path $env:SystemRoot 'System32/DirectML.dll'
