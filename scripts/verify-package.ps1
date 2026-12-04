@@ -133,6 +133,7 @@ function Run-Check([string]$Name,[string[]]$Arguments,[int]$ExpectedExit=0,[stri
     } finally { $process.Dispose() }
 }
 try {
+    $env:HARVESTER_TEST_FIXTURES = Join-Path $root 'tests/fixtures'
     Run-Check 'help' @('--help')
     Run-Check 'version' @('--version')
     if ((Get-Content -LiteralPath (Join-Path $out 'version.stdout.log') -Raw).Trim() -cne "Harvester $($manifest.version)") { throw 'CLI and package versions differ' }
@@ -156,7 +157,6 @@ try {
         & (Join-Path $PSScriptRoot 'verify-gui.ps1') -Executable $exe -ConfigTemplate (Join-Path $Package 'config.json') -OutputDirectory $dashboard
         $checks += [ordered]@{name='dashboard'; exit_code=0; expected_exit=0; report=(Join-Path $dashboard 'result.json')}
     }
-    $env:HARVESTER_TEST_FIXTURES = Join-Path $root 'tests/fixtures'
     Run-Check 'invalid-backend' @('--selftest','--backend','not-a-backend') 2
     Run-Check 'unknown-option' @('--unknown-option') 2
     Run-Check 'platform-selftest' @('--platform-selftest')
