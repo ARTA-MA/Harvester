@@ -37,12 +37,32 @@ pub(super) fn dialog(f: &Frame) -> bool {
 pub(super) fn goblin(f: &Frame) -> bool {
     find(f, asset!("goblin"), [0.45, 0.12, 0.87, 0.47]).is_some()
 }
-pub(super) fn refusal_close(f: &Frame) -> Option<Point> {
-    // Exclude the Buildings & Heroes close button behind the modal.
-    let region = [0.50, 0.10, 0.94, 0.55];
-    find(f, asset!("offer-close"), region)
+fn close_on_title(f: &Frame, title: Hit, right: f64) -> Option<Point> {
+    let y = title.center[1];
+    let padding = (title.size[1] * 1.8).max(0.055);
+    let region = [
+        title.center[0] + title.size[0] * 0.5,
+        y - padding,
+        right,
+        y + padding,
+    ];
+    find(f, asset!("modal-close"), region)
+        .or_else(|| find(f, asset!("offer-close"), region))
         .or_else(|| find(f, asset!("list-close"), region))
-        .map(|h| h.center)
+        .map(|hit| hit.center)
+}
+
+pub(super) fn refusal_close(f: &Frame) -> Option<Point> {
+    if let Some(title) = find(f, asset!("need"), [0.14, 0.09, 0.90, 0.73]) {
+        return close_on_title(f, title, 0.94);
+    }
+    let title = find(f, asset!("goblin"), [0.45, 0.12, 0.87, 0.47])?;
+    close_on_title(f, title, 0.94)
+}
+
+pub(super) fn dialog_close(f: &Frame) -> Option<Point> {
+    let title = find(f, asset!("dialog-title"), [0.13, 0., 0.78, 0.24])?;
+    close_on_title(f, title, 0.94)
 }
 
 pub(super) fn need(f: &Frame) -> bool {
@@ -59,14 +79,13 @@ fn bounds(f: &Frame, roi: Rect) -> [i32; 4] {
     ]
 }
 
-// Locate the edges of the white numerals inside the known game price field.
-// Surrounding a number with a changing amount of empty bar hurts CTC recognition.
-fn number(io: &mut impl HomeIo, f: &Frame, roi: Rect) -> Result<i64> {
-    let crop = f.crop(bounds(f, roi))?;
-    read_digits(io, &crop)
+fn read_digits(io: &mut impl HomeIo, crop: &Frame) -> Result<i64> {
+    try_read_digits(io, crop)?.ok_or_else(|| anyhow!("resource number could not be verified"))
 }
 
-fn read_digits(io: &mut impl HomeIo, crop: &Frame) -> Result<i64> {
+// Locate the edges of the white numerals inside the known game price field.
+// Surrounding a number with a changing amount of empty bar hurts CTC recognition.
+fn try_read_digits(io: &mut impl HomeIo, crop: &Frame) -> Result<Option<i64>> {
     let (mut x0, mut y0, mut x1, mut y1) = (crop.width, crop.height, 0, 0);
     for (i, &[b, g, r]) in crop.bgr.as_chunks::<3>().0.iter().enumerate() {
         if r.min(g).min(b) > 213 && r.max(g).max(b) - r.min(g).min(b) < 38 {
@@ -77,52 +96,93 @@ fn read_digits(io: &mut impl HomeIo, crop: &Frame) -> Result<i64> {
             y1 = y1.max(y);
         }
     }
-    ensure!(
-        x1 >= x0 && y1 > y0 + 2,
-        "price or balance digits are unreadable"
-    );
+    if x1 < x0 || y1 <= y0 + 2 {
+        return Ok(None);
+    }
     let trimmed = crop.crop([
         x0.saturating_sub(2) as i32,
         y0.saturating_sub(2) as i32,
         (x1 + 3) as i32,
         (y1 + 3) as i32,
     ])?;
-    io.number(&trimmed)?
-        .filter(|n| (0..=2_000_000_000).contains(n))
-        .ok_or_else(|| anyhow!("resource number could not be verified"))
+    Ok(io
+        .number(&trimmed)?
+        .filter(|n| (0..=2_000_000_000).contains(n)))
+}
+
+pub(super) fn balance(io: &mut impl HomeIo, f: &Frame, resource: Resource) -> Result<i64> {
+    let png = match resource {
+        Resource::Gold => asset!("hud-gold").as_slice(),
+        Resource::Elixir => asset!("hud-elixir").as_slice(),
+    };
+    let h = find(f, png, [0.53, 0., 1., 0.30])
+        .with_context(|| format!("{} storage icon is missing", resource.name()))?;
+    let [x, y] = h.center;
+    let [w, height] = h.size;
+    let crop = f.crop(bounds(
+        f,
+        [
+            x - 5.6 * w,
+            y - height * 0.27,
+            x - w * 0.62,
+            y + height * 0.27,
+        ],
+    ))?;
+    // The wallet is right-aligned on a translucent bar. Background scenery
+    // can add white pixels far to the left of the actual number.
+    let mut ink = vec![false; crop.width];
+    for row in crop.bgr.chunks_exact(crop.width * 3) {
+        for (x, &[b, g, r]) in row.as_chunks::<3>().0.iter().enumerate() {
+            ink[x] |= r.min(g).min(b) > 213 && r.max(g).max(b) - r.min(g).min(b) < 38;
+        }
+    }
+    let mut left = ink
+        .iter()
+        .rposition(|&on| on)
+        .context("Storage balance has no digits")?;
+    // Group separators beside a narrow 1 can span more than half the bar's
+    // text height. Count the empty columns between ink, excluding the digit.
+    let max_gap = (crop.height * 2 / 3).max(8);
+    while let Some(previous) = ink[..left].iter().rposition(|&on| on) {
+        if left - previous - 1 > max_gap {
+            break;
+        }
+        left = previous;
+    }
+    let digits = crop.crop([
+        left.saturating_sub(2) as i32,
+        0,
+        crop.width as i32,
+        crop.height as i32,
+    ])?;
+    if let Some(value) = try_read_digits(io, &digits)? {
+        return Ok(value);
+    }
+    // The translucent resource bar can touch the outline of otherwise clear
+    // lettering. Compare two independent neutral-ink masks on the same field.
+    let masked = |floor: u8, chroma: u8| {
+        let mut out = Frame::solid(digits.width + 8, digits.height + 8, [0; 3]);
+        for (i, &[b, g, r]) in digits.bgr.as_chunks::<3>().0.iter().enumerate() {
+            let low = b.min(g).min(r);
+            if low > floor && b.max(g).max(r) - low < chroma {
+                let j = ((i / digits.width + 4) * out.width + i % digits.width + 4) * 3;
+                out.bgr[j..j + 3].fill(255);
+            }
+        }
+        out
+    };
+    let first = io.number(&masked(197, 45))?;
+    let second = io.number(&masked(220, 32))?;
+    first
+        .filter(|n| Some(*n) == second && (0..=2_000_000_000).contains(n))
+        .with_context(|| format!("Cannot read the {} storage balance", resource.name()))
 }
 
 pub(super) fn balances(io: &mut impl HomeIo, f: &Frame) -> Result<[i64; 2]> {
-    let mut result = [0; 2];
-    for (i, png) in [
-        asset!("hud-gold").as_slice(),
-        asset!("hud-elixir").as_slice(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let h = find(f, png, [0.53, 0., 1., 0.30])
-            .ok_or_else(|| anyhow!("{} storage icon is missing", Resource::ALL[i].name()))?;
-        let [x, y] = h.center;
-        let [w, height] = h.size;
-        result[i] = number(
-            io,
-            f,
-            [
-                x - 5.6 * w,
-                y - height * 0.27,
-                x - w * 0.62,
-                y + height * 0.27,
-            ],
-        )
-        .with_context(|| {
-            format!(
-                "Cannot read the {} storage balance",
-                Resource::ALL[i].name()
-            )
-        })?;
-    }
-    Ok(result)
+    Ok([
+        balance(io, f, Resource::Gold)?,
+        balance(io, f, Resource::Elixir)?,
+    ])
 }
 
 pub(super) fn home(f: &Frame) -> bool {
@@ -487,8 +547,7 @@ pub(super) fn offers(
             // Red cost numerals indicate an unavailable resource. The balance
             // read independently determines affordability for the row's cost.
             if r.balance(balances) >= cost {
-                let n = number(
-                    io,
+                let price = f.crop(bounds(
                     f,
                     [
                         x - w * 0.72,
@@ -496,12 +555,16 @@ pub(super) fn offers(
                         x + w * 0.49,
                         y - height * 0.49,
                     ],
-                )?;
-                ensure!(
-                    n == cost,
-                    "{} hammer price {n} differs from the Wall list price {cost}",
-                    r.name()
-                );
+                ))?;
+                // This hammer opens the confirmation dialog. Its larger price and
+                // currency must still match before the app can confirm a purchase.
+                if let Some(n) = try_read_digits(io, &price)? {
+                    ensure!(
+                        n == cost,
+                        "{} hammer price {n} differs from the Wall list price {cost}",
+                        r.name()
+                    );
+                }
             }
             options.push((r, h.center));
         }
@@ -524,8 +587,7 @@ pub(super) fn confirm(
         currency(f, x + w * 0.82, y + height * 2.02, w * 0.065, height * 0.22) == Some(expected),
         "wall confirmation currency changed"
     );
-    let displayed = number(
-        io,
+    let mut price = f.crop(bounds(
         f,
         [
             x - w * 1.00,
@@ -533,7 +595,9 @@ pub(super) fn confirm(
             x + w * 0.52,
             y + height * 2.58,
         ],
-    )?;
+    ))?;
+    normalize_red_price(&mut price);
+    let displayed = read_digits(io, &price)?;
     ensure!(
         displayed == cost,
         "wall confirmation price {displayed} differs from selected price {cost}"

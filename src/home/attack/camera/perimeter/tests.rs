@@ -353,3 +353,141 @@ fn lower_view_of_separated_buildings_requires_a_pan_before_upper_drops() {
     assert_eq!(upper_drops.len(), 12);
     assert!(upper_drops.iter().all(|p| clear_of_hud(*p)));
 }
+
+struct ProbeReplay {
+    shown: Frame,
+    taps: Vec<Point>,
+}
+impl HomeIo for ProbeReplay {
+    fn frame(&mut self) -> Result<Frame> {
+        Ok(self.shown.clone())
+    }
+    fn tap(&mut self, at: Point) -> Result<()> {
+        self.taps.push(at);
+        Ok(())
+    }
+    fn wait(&mut self, _: Duration) -> Result<()> {
+        Ok(())
+    }
+    fn number(&mut self, _: &Frame) -> Result<Option<i64>> {
+        Ok(Some(23))
+    }
+    fn step(&mut self, _: &'static str) {}
+    fn drag(&mut self, _: Point, _: Point, _: Duration) -> Result<()> {
+        anyhow::bail!("unexpected drag")
+    }
+    fn zoom(&mut self, _: Point, _: i16) -> Result<()> {
+        anyhow::bail!("unexpected zoom")
+    }
+}
+
+// Simulate the game's first visible border on the same terrain after the HUD tap.
+fn border_frames(mut hidden: Frame) -> (Frame, Frame) {
+    for y in 270..710 {
+        for x in 530..1050 {
+            let at = (hidden.width * y + x) * 3;
+            hidden.bgr[at..at + 3].copy_from_slice(&[50, 150, 100]);
+        }
+    }
+    let mut shown = hidden.clone();
+    for x in 535..1045 {
+        let line = 690 - (x - 530) * 3 / 4;
+        for y in line - 1..line + 30 {
+            let at = (shown.width * y + x) * 3;
+            let color = if y <= line + 1 {
+                [40, 70, 170]
+            } else {
+                [45, 135, 116]
+            };
+            shown.bgr[at..at + 3].copy_from_slice(&color);
+        }
+    }
+    (hidden, shown)
+}
+
+fn check_probe(hidden: Frame, shown: Frame) -> Result<()> {
+    let mut io = ProbeReplay {
+        shown,
+        taps: Vec::new(),
+    };
+    let opponent = Opponent::read(&hidden)?;
+    let card = troops::available(&mut io, &hidden, &[])?.context("missing scout troop")?;
+    let mut map = Perimeter::empty(&hidden);
+    assert!(!map.record(&hidden));
+    map.probe = Some(BorderProbe {
+        opponent: &opponent,
+        card,
+        remaining: 3,
+    });
+    let visible = map.observe(&mut io, hidden.clone())?;
+    assert_eq!(io.taps.len(), 1);
+    assert!(io.taps[0][0] > 0.96 && io.taps[0][1] < 0.08);
+    assert!(map.sites.iter().any(|s| !s.is_empty()));
+    map.observe(&mut io, visible)?;
+    assert_eq!(io.taps.len(), 1, "a visible boundary needs no probe");
+    let partial = map.survey_failure(&mut io, anyhow::anyhow!("incomplete survey"));
+    assert!(partial.is::<crate::home::attack::UnmappedScout>());
+    assert_eq!(io.taps.len(), 1, "the skip check must not deploy or tap");
+
+    io.shown = hidden.clone();
+    io.taps.clear();
+    let mut map = Perimeter::empty(&hidden);
+    map.probe = Some(BorderProbe {
+        opponent: &opponent,
+        card,
+        remaining: 3,
+    });
+    let mut covered = hidden.clone();
+    for row in 0..115 {
+        let start = (row * covered.width + 1750) * 3;
+        let end = (row + 1) * covered.width * 3;
+        covered.bgr[start..end].fill(0);
+    }
+    map.observe(&mut io, covered)?;
+    assert!(io.taps.is_empty(), "the HUD icon must be visible");
+    for _ in 0..2 {
+        map.observe(&mut io, hidden.clone())?;
+    }
+    let error = map.observe(&mut io, hidden).unwrap_err();
+    assert!(error.is::<crate::home::attack::UnmappedScout>());
+    assert_eq!(io.taps.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn hidden_border_is_refreshed_from_the_scout_hud_before_using_sites() -> Result<()> {
+    use crate::home::attack::{fixture_crop, tests::load};
+    let mut scene = load("background-scout");
+    // Retain landmarks for camera registration while removing red boundary ink.
+    for p in scene.bgr.chunks_exact_mut(3) {
+        p[2] = p[0];
+    }
+    for overlay in [
+        load("battle-hud"),
+        fixture_crop("opponent", 0, 0),
+        fixture_crop("selected", 280, 910),
+    ] {
+        for (dst, src) in scene
+            .bgr
+            .chunks_exact_mut(3)
+            .zip(overlay.bgr.chunks_exact(3))
+        {
+            if src != [0, 0, 0] {
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/home");
+    for (name, x, y) in [
+        ("attack/next.png", 1750, 780),
+        ("walls/hud-gold.png", 1852, 17),
+    ] {
+        let sprite = Frame::load(&assets.join(name))?;
+        for (row, pixels) in sprite.bgr.chunks_exact(sprite.width * 3).enumerate() {
+            let at = ((y + row) * scene.width + x) * 3;
+            scene.bgr[at..at + pixels.len()].copy_from_slice(pixels);
+        }
+    }
+    let (hidden, shown) = border_frames(scene);
+    check_probe(hidden, shown)
+}

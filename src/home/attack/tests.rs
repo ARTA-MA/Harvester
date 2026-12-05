@@ -32,7 +32,7 @@ impl HomeIo for Replay {
     fn step(&mut self, _: &'static str) {}
 }
 
-fn load(name: &str) -> Frame {
+pub(super) fn load(name: &str) -> Frame {
     Frame::load(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(format!("tests/fixtures/home/attack/{name}.png")),
@@ -258,13 +258,31 @@ fn resumes_on_actual_battle_results_and_verifies_village_after_return() {
         ..AttackSession::default()
     };
     let mut replay = Replay {
-        frames: VecDeque::from([result, load("home")]),
+        frames: VecDeque::from([result.clone(), result, load("home")]),
         taps: Vec::new(),
     };
     deploy_and_return(&mut replay, &mut session).unwrap();
     assert_eq!(replay.taps.len(), 1);
     let [x, y] = replay.taps[0];
     assert!((830.0..1092.0).contains(&(x * 1920.)) && (866.0..999.0).contains(&(y * 1080.)));
+}
+
+#[test]
+fn returning_does_not_click_a_result_button_that_has_already_disappeared() {
+    let mut session = AttackSession {
+        accepted: true,
+        ..Default::default()
+    };
+    let mut replay = Replay {
+        frames: VecDeque::from([
+            load("result"),
+            Frame::solid(1920, 1080, [0; 3]),
+            load("home"),
+        ]),
+        taps: Vec::new(),
+    };
+    deploy_and_return(&mut replay, &mut session).unwrap();
+    assert!(replay.taps.is_empty());
 }
 
 #[test]
@@ -286,7 +304,7 @@ fn returning_twice_records_one_battle_even_if_the_first_tap_is_interrupted() {
             Ok(())
         }
         fn frame(&mut self) -> Result<Frame> {
-            Ok(load("home"))
+            Ok(load(if self.taps < 3 { "result" } else { "home" }))
         }
         fn drag(&mut self, _: Point, _: Point, _: Duration) -> Result<()> {
             unreachable!()
@@ -307,7 +325,8 @@ fn returning_twice_records_one_battle_even_if_the_first_tap_is_interrupted() {
         taps: 0,
     };
     let mut session = AttackSession::default();
-    assert!(return_to_village(&mut io, &mut session, [0.5, 0.85]).is_err());
-    return_to_village(&mut io, &mut session, [0.5, 0.85]).unwrap();
+    assert!(return_to_village(&mut io, &mut session).is_err());
+    return_to_village(&mut io, &mut session).unwrap();
     assert_eq!(io.recorded, 1);
+    assert_eq!(io.taps, 3);
 }

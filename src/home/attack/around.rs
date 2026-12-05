@@ -59,7 +59,7 @@ pub(crate) fn deploy_around_and_return(
         "Could not confirm the qualifying opponent, results, or village",
     )?;
     match view {
-        BattleView::Results(home) => return return_to_village(io, session, home),
+        BattleView::Results => return return_to_village(io, session),
         BattleView::Village => return Ok(()),
         BattleView::Scout | BattleView::Battle => {}
     }
@@ -91,8 +91,19 @@ pub(crate) fn deploy_around_and_return(
             })
             .collect();
         support::prepare(io, session, &frame)?;
-        let mut map = Perimeter::start(io, frame)?;
-        frame = io.frame()?;
+        // The game can hide the deployment boundary until a troop is selected.
+        // Confirm the card and count before collecting any boundary samples.
+        io.step("Around the Base / select troop to reveal deployment boundary");
+        let first = &mut session.around.army[0];
+        let (selected, selected_view) = troops::select(io, &frame, &first.card)?;
+        first.card = selected;
+        session.verify_opponent(&selected_view)?;
+        let opponent = session
+            .opponent
+            .as_ref()
+            .context("Missing the qualifying opponent")?;
+        let (mut map, zoomed) = Perimeter::start(io, selected_view, opponent, selected)?;
+        frame = zoomed;
         session.verify_opponent(&frame)?;
         // Record both halves while the scouting boundary and exterior terrain
         // are visible. Later troop effects can cover the original ground.
@@ -101,7 +112,9 @@ pub(crate) fn deploy_around_and_return(
             session.verify_opponent(&view)?;
             let mut requests = troop_routes(&session.around.army, half);
             requests.extend([(24, true), (5, false)]);
-            let saved = map.save_half(&view, half, &requests)?;
+            let saved = map
+                .save_half(&view, half, &requests)
+                .map_err(|error| map.survey_failure(io, error))?;
             Ok((view, saved))
         };
         let (view, lower) = scout(Half::LowerLeft, frame)?;
@@ -141,8 +154,8 @@ pub(crate) fn deploy_around_and_return(
             Phase::Results => {
                 session.report_deployment(io);
                 io.step("Around the Base / wait for battle results");
-                let home = wait_for_results(io, session)?;
-                return return_to_village(io, session, home);
+                wait_for_results(io, session)?;
+                return return_to_village(io, session);
             }
         };
         match result {
@@ -151,15 +164,13 @@ pub(crate) fn deploy_around_and_return(
                 session.around.phase = next;
             }
             Ok(None) => {
-                let home = wait_for_results(io, session)?;
-                return return_to_village(io, session, home);
+                wait_for_results(io, session)?;
+                return return_to_village(io, session);
             }
             Err(error) => {
                 // A battle can finish between any two frames, including during a camera move.
-                if session.accepted
-                    && let Some(home) = return_button(&io.frame()?)
-                {
-                    return return_to_village(io, session, home.center);
+                if session.accepted && return_button(&io.frame()?).is_some() {
+                    return return_to_village(io, session);
                 }
                 return Err(error);
             }

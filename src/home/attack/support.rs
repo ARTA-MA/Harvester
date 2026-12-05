@@ -148,9 +148,73 @@ fn hits(frame: &Frame, png: &'static [u8], region: Region, threshold: f64) -> Ve
     found
 }
 
-// Hero skins share the blue-violet frame and level badge. Siege machines
-// have a cyan card. The filled backgrounds span both sides of the portrait.
-fn unit_slots(frame: &Frame, kind: Kind) -> Vec<Slot> {
+fn hero_slots(frame: &Frame) -> Vec<Slot> {
+    // Every hero portrait has a black level badge in its lower-left corner.
+    // Purple scenery remains visible through the empty deployment slots.
+    let top = frame.height * 86 / 100;
+    let dark: Vec<u8> = frame.bgr[top * frame.width * 3..]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| u8::from(*p.iter().max().unwrap() < 60))
+        .collect();
+    let mut slots = Vec::new();
+    for badge in crate::imaging::components(&dark, frame.width, frame.height - top) {
+        let h = badge.height as f64;
+        let size = h / frame.height as f64;
+        let aspect = badge.width as f64 / h;
+        if !(0.019..=0.034).contains(&size) || !(0.85..=1.6).contains(&aspect) {
+            continue;
+        }
+        let y = top + badge.y;
+        let mut white = 0;
+        for row in y..y + badge.height {
+            let start = (row * frame.width + badge.x) * 3;
+            white += frame.bgr[start..start + badge.width * 3]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|p| p.iter().all(|&c| c > 185))
+                .count();
+        }
+        if white * 100 < 4 * badge.width * badge.height {
+            continue;
+        }
+        let slot = Slot {
+            center: [
+                (badge.x as f64 + h * 1.65) / frame.width as f64,
+                (y as f64 - h * 1.15) / frame.height as f64,
+            ],
+            width: h * 3.85 / frame.width as f64,
+            height: size * 5.,
+        };
+        // Require violet card frame on both sides of the portrait.
+        let violet_edge = |side: f64| {
+            (0..32)
+                .filter(|i| {
+                    let [b, g, r] = slot.sample(
+                        frame,
+                        side * (0.36 + f64::from(i % 4) * 0.035),
+                        -0.46 + f64::from(i / 4) * 0.10,
+                    );
+                    b > 75
+                        && b.saturating_sub(r) > 37
+                        && b.saturating_sub(g) > 43
+                        && r < 157
+                        && g < 140
+                })
+                .count()
+                >= 4
+        };
+        if violet_edge(-1.) && violet_edge(1.) && !slot.spell_header(frame) {
+            slots.push(slot);
+        }
+    }
+    slots.sort_by(|a, b| a.center[0].total_cmp(&b.center[0]));
+    slots
+}
+
+fn framed_slots(frame: &Frame, kind: Kind) -> Vec<Slot> {
     let top = frame.height * 82 / 100;
     let mask: Vec<_> = frame.bgr[(top * frame.width * 3)..]
         .as_chunks::<3>()
@@ -215,6 +279,28 @@ fn unit_slots(frame: &Frame, kind: Kind) -> Vec<Slot> {
     }
     slots.sort_by(|a, b| a.center[0].total_cmp(&b.center[0]));
     slots
+}
+
+fn unit_slots(frame: &Frame, kind: Kind) -> Vec<Slot> {
+    let framed = framed_slots(frame, kind);
+    if kind == Kind::Siege {
+        return framed;
+    }
+    // The badge identifies the card even when its portrait splits the rim.
+    // Use the measured rim, when present, for health and selection sampling.
+    hero_slots(frame)
+        .into_iter()
+        .map(|badge| {
+            framed
+                .iter()
+                .copied()
+                .find(|rim| {
+                    (rim.center[0] - badge.center[0]).abs() < badge.width * 0.25
+                        && (rim.center[1] - badge.center[1]).abs() < badge.height * 0.2
+                })
+                .unwrap_or(badge)
+        })
+        .collect()
 }
 
 fn totems(frame: &Frame) -> Vec<Slot> {
@@ -805,6 +891,30 @@ mod tests {
         }
         f
     }
+    #[test]
+    fn icy_scenery_in_empty_slots_does_not_create_a_fifth_hero() {
+        for name in ["icy-scout-162118", "icy-scout-916834"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/screenshots/support")
+                .join(format!("{name}.png"));
+            if !path.is_file() {
+                continue;
+            }
+            let crop = Frame::load(&path).unwrap();
+            let mut scout = Frame::solid(1920, 1080, [0; 3]);
+            scout.bgr[884 * 1920 * 3..].copy_from_slice(&crop.bgr);
+            let heroes = unit_slots(&scout, Kind::Hero);
+            let centers: Vec<_> = heroes
+                .iter()
+                .map(|s| (s.center[0] * 1920.).round() as i32)
+                .collect();
+            assert_eq!(centers.len(), 4, "{name}: {centers:?}");
+            for (x, expected) in centers.iter().zip([601, 724, 843, 964]) {
+                assert!((*x - expected).abs() <= 7, "{name}: {centers:?}");
+            }
+        }
+    }
+
     #[test]
     fn ability_retries_only_a_still_ready_hero_and_times_out_individually() {
         let mut watch = AbilityWatch::new();

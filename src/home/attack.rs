@@ -298,6 +298,16 @@ fn position_camera(io: &mut impl HomeIo, mut frame: Frame) -> Result<Frame> {
     bail!("No continuous red deployment boundary with open ground after two confirmed camera pans")
 }
 
+#[derive(Debug)]
+pub(crate) struct UnmappedScout;
+
+impl std::fmt::Display for UnmappedScout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not verify deployment routes on the scouting map")
+    }
+}
+impl std::error::Error for UnmappedScout {}
+
 /// Retained by the runtime only for the current qualifying opponent.
 #[derive(Default)]
 pub struct AttackSession {
@@ -357,7 +367,7 @@ impl AttackSession {
 enum BattleView {
     Scout,
     Battle,
-    Results(Point),
+    Results,
     Village,
 }
 
@@ -365,10 +375,8 @@ fn battle_view(f: &Frame, session: &AttackSession) -> Option<BattleView> {
     if session.returning && village_battle(f).is_some() {
         return Some(BattleView::Village);
     }
-    if session.accepted
-        && let Some(hit) = return_button(f)
-    {
-        return Some(BattleView::Results(hit.center));
+    if session.accepted && return_button(f).is_some() {
+        return Some(BattleView::Results);
     }
     if session.returning || !battle_hud(f) {
         return None;
@@ -381,7 +389,7 @@ fn battle_view(f: &Frame, session: &AttackSession) -> Option<BattleView> {
     (session.accepted || session.pending.is_some()).then_some(BattleView::Battle)
 }
 
-fn return_to_village(io: &mut impl HomeIo, session: &mut AttackSession, home: Point) -> Result<()> {
+fn return_to_village(io: &mut impl HomeIo, session: &mut AttackSession) -> Result<()> {
     if !session.reward_recorded {
         io.step("Auto Attack / read battle rewards");
         io.record_result()?;
@@ -390,11 +398,25 @@ fn return_to_village(io: &mut impl HomeIo, session: &mut AttackSession, home: Po
     io.step("Auto Attack / return to Home Village");
     // A pause may arrive after posting this tap but before the new frame arrives.
     session.returning = true;
-    io.tap(home)?;
+    let mut presses = 0;
+    let mut last_press: Option<Instant> = None;
     until(
         io,
         Duration::from_secs(30),
-        |_, f| Ok(village_battle(f).map(|_| ())),
+        |io, f| {
+            if village_battle(f).is_some() {
+                return Ok(Some(()));
+            }
+            if presses < 4
+                && last_press.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                && let Some(button) = return_button(f)
+            {
+                io.tap(button.center)?;
+                presses += 1;
+                last_press = Some(Instant::now());
+            }
+            Ok(None)
+        },
         "Return Home was sent but village Battle and Build controls did not appear",
     )
 }
@@ -410,7 +432,7 @@ pub fn deploy_and_return(io: &mut impl HomeIo, session: &mut AttackSession) -> R
         )?;
         match screen {
             BattleView::Village => return Ok(()),
-            BattleView::Results(home) => return return_to_village(io, session, home),
+            BattleView::Results => return return_to_village(io, session),
             BattleView::Scout | BattleView::Battle => {}
         }
         session.verify_opponent(&frame)?;
@@ -478,18 +500,18 @@ pub fn deploy_and_return(io: &mut impl HomeIo, session: &mut AttackSession) -> R
         session.spent.push(card.identity);
     }
     io.step("Auto Attack / wait for battle results");
-    let home = wait_for_results(io, session)?;
-    return_to_village(io, session, home)
+    wait_for_results(io, session)?;
+    return_to_village(io, session)
 }
 
-fn wait_for_results(io: &mut impl HomeIo, session: &AttackSession) -> Result<Point> {
+fn wait_for_results(io: &mut impl HomeIo, session: &AttackSession) -> Result<()> {
     let mut mismatch_since = None;
     until(
         io,
         Duration::from_secs(230),
         |_, f| {
-            if let Some(hit) = return_button(f) {
-                return Ok(Some(hit.center));
+            if return_button(f).is_some() {
+                return Ok(Some(()));
             }
             if battle_hud(f) {
                 if let Err(error) = session.verify_opponent(f) {

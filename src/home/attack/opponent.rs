@@ -1,8 +1,8 @@
 use crate::imaging::{self, Frame};
 use anyhow::{Context, Result, ensure};
 
-const WIDTH: usize = 250;
-const HEIGHT: usize = 21;
+const WIDTH: usize = 500;
+const HEIGHT: usize = 42;
 
 #[derive(Clone, Copy)]
 struct Banner {
@@ -18,7 +18,7 @@ impl Banner {
         Some(Self {
             left: f64::from(gold[0]) + 0.1 * size,
             top: f64::from(gold[1]) - 2.43 * size,
-            pitch: size / 20.,
+            pitch: size / 40.,
         })
     }
 }
@@ -33,7 +33,7 @@ impl Letters {
         let mut mask = vec![false; WIDTH * HEIGHT];
         let mut count = 0;
         let mut blank = 0;
-        let radius = (banner.pitch * 2.).floor().max(1.) as i32;
+        let radius = (banner.pitch * 4.).floor().max(1.) as i32;
         let pixel = |x: i32, y: i32| {
             if x < 0 || x >= frame.width as i32 || y < 0 || y >= frame.height as i32 {
                 return None;
@@ -75,11 +75,11 @@ impl Letters {
                 }
             }
             blank = if ink { 0 } else { blank + 1 };
-            if blank >= 11 && count > 0 {
+            if blank >= 22 && count > 0 {
                 break;
             }
         }
-        (count >= 10).then_some(Self { mask, count })
+        (count >= 40).then_some(Self { mask, count })
     }
 
     fn matches(&self, other: &Self) -> bool {
@@ -121,9 +121,10 @@ impl Opponent {
             .context("Could not locate the opponent name above available loot")?;
         // Thin Unicode glyphs can be entirely antialiased gray. Keep the
         // same threshold for every subsequent comparison with this opponent.
-        let (min_ink, letters) = [211, 175]
-            .into_iter()
-            .find_map(|ink| Letters::read(frame, banner, ink).map(|letters| (ink, letters)))
+        let (min_ink, letters) = Letters::read(frame, banner, 211)
+            .filter(|s| s.count >= 160)
+            .map(|s| (211, s))
+            .or_else(|| Letters::read(frame, banner, 175).map(|s| (175, s)))
             .context("The qualifying opponent's name was unreadable")?;
         Ok(Self {
             banner,

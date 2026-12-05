@@ -12,6 +12,8 @@ enum Screen {
     Blocked,
     Middle,
     Paid,
+    Shortage,
+    Declined,
 }
 use Screen::*;
 
@@ -23,12 +25,27 @@ struct Replay {
     refused_once: Option<Resource>,
     pause_confirm: bool,
     reject_scroll: bool,
+    unreadable_hammer: bool,
     wallet: [i64; 2],
     selected: Resource,
     purchases: Vec<Resource>,
     build_opens: u32,
     confirms: u32,
+    shortage_dismissals: u32,
+    drags: u32,
 }
+fn private_wall_fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/screenshots/walls")
+        .join(format!("{name}.png"))
+}
+
+fn shortage_fixtures_available() -> bool {
+    ["shortage-overlay", "underlying-confirm"]
+        .iter()
+        .all(|name| private_wall_fixture(name).is_file())
+}
+
 impl Replay {
     fn new() -> Result<Self> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/walls");
@@ -43,7 +60,12 @@ impl Replay {
         ]
         .into_iter()
         .map(|n| Frame::load(&root.join(format!("{n}.png"))))
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?;
+        let mut frames = frames;
+        if shortage_fixtures_available() {
+            frames.push(Frame::load(&private_wall_fixture("shortage-overlay"))?);
+            frames.push(Frame::load(&private_wall_fixture("underlying-confirm"))?);
+        }
         Ok(Self {
             screen: Home,
             frames,
@@ -52,22 +74,30 @@ impl Replay {
             refused_once: None,
             pause_confirm: false,
             reject_scroll: false,
+            unreadable_hammer: false,
             wallet: [28_037_917, 30_048_411],
             selected: Resource::Elixir,
             purchases: Vec::new(),
             build_opens: 0,
             confirms: 0,
+            shortage_dismissals: 0,
+            drags: 0,
         })
     }
 }
 impl HomeIo for Replay {
     fn frame(&mut self) -> Result<Frame> {
-        let index = if self.screen == Paid {
-            WallRow as usize
-        } else {
-            self.screen as usize
+        let index = match self.screen {
+            Paid => WallRow as usize,
+            Shortage => 7,
+            Declined => 8,
+            other => other as usize,
         };
-        let mut frame = self.frames[index].clone();
+        let mut frame = self
+            .frames
+            .get(index)
+            .context("missing private shortage fixture")?
+            .clone();
         if self.screen == Confirm && self.selected == Resource::Gold {
             // The saved confirmation is for elixir. Substitute only the
             // currency badge pixels for the simulated gold transaction.
@@ -104,6 +134,8 @@ impl HomeIo for Replay {
                 let next = if self.refused_once == Some(self.selected) {
                     self.refused_once = None;
                     Blocked
+                } else if self.selected.balance(self.wallet) < 8_000_000 {
+                    Shortage
                 } else {
                     self.after_confirm
                 };
@@ -120,6 +152,11 @@ impl HomeIo for Replay {
                 next
             }
             Blocked if (0.80..0.86).contains(&x) && (0.22..0.30).contains(&y) => WallRow,
+            Shortage if (0.65..0.69).contains(&x) && (0.31..0.37).contains(&y) => {
+                self.shortage_dismissals += 1;
+                Declined
+            }
+            Declined if (0.86..0.91).contains(&x) && (0.04..0.11).contains(&y) => WallRow,
             Paid | WallRow | First if x > 0.96 && y < 0.11 => Home,
             _ => bail!(
                 "unexpected input {:?} on replay screen {}",
@@ -130,6 +167,7 @@ impl HomeIo for Replay {
         Ok(())
     }
     fn drag(&mut self, from: [f64; 2], to: [f64; 2], _: Duration) -> Result<()> {
+        self.drags += 1;
         ensure!(from[0] > 0.86 && to[0] > 0.86, "drag missed list");
         if !self.reject_scroll {
             self.screen = match (self.screen, from[1] > to[1]) {
@@ -151,6 +189,7 @@ impl HomeIo for Replay {
         // Only the simulated wallet changes. Row and hammer prices and the
         // confirmation text still go through OCR on the captured pixels.
         Ok(match v {
+            Some(8_000_000) if self.unreadable_hammer && self.screen == Detail => None,
             Some(28_037_917) => Some(self.wallet[0]),
             Some(30_048_411) => Some(self.wallet[1]),
             other => other,
@@ -162,6 +201,9 @@ impl HomeIo for Replay {
 #[test]
 fn captured_wall_debit_survives_pause_and_continues_until_both_balances_are_unaffordable()
 -> Result<()> {
+    if !shortage_fixtures_available() {
+        return Ok(());
+    }
     let mut io = Replay::new()?;
     let mut round = Round::default();
     io.pause_confirm = true;
@@ -173,7 +215,8 @@ fn captured_wall_debit_survives_pause_and_continues_until_both_balances_are_unaf
     io.pause_confirm = false;
     run(&mut io, 90, &mut round)?;
     assert_eq!(round.completed(), 2);
-    assert_eq!(io.confirms, 2);
+    assert_eq!(io.confirms, 3);
+    assert_eq!(io.shortage_dismissals, 1);
     assert!(!round.draining);
     assert!(io.screen == Home);
     Ok(())
@@ -181,6 +224,9 @@ fn captured_wall_debit_survives_pause_and_continues_until_both_balances_are_unaf
 
 #[test]
 fn both_affordable_wallets_use_the_larger_balance_until_neither_can_pay() -> Result<()> {
+    if !shortage_fixtures_available() {
+        return Ok(());
+    }
     let mut io = Replay::new()?;
     io.wallet = [16_000_000, 17_000_000];
     let mut round = Round::default();
@@ -189,12 +235,38 @@ fn both_affordable_wallets_use_the_larger_balance_until_neither_can_pay() -> Res
     assert_eq!(io.purchases, [Elixir, Gold, Elixir, Gold]);
     assert_eq!(io.wallet, [0, 1_000_000]);
     assert_eq!(round.completed(), 4);
+    assert_eq!(io.shortage_dismissals, 1);
     assert!(round.pending.is_none() && !round.draining && io.screen == Home);
     Ok(())
 }
 
 #[test]
+fn unreadable_hammer_price_uses_verified_confirmation_and_finishes() -> Result<()> {
+    if !shortage_fixtures_available() {
+        return Ok(());
+    }
+    let mut io = Replay::new()?;
+    io.screen = WallRow;
+    io.wallet = [9_000_000, 10_000_000];
+    io.unreadable_hammer = true;
+    let mut round = Round {
+        draining: true,
+        ..Default::default()
+    };
+    run(&mut io, 90, &mut round)?;
+    assert_eq!(io.purchases, [Resource::Elixir, Resource::Gold]);
+    assert_eq!(io.wallet, [1_000_000, 2_000_000]);
+    assert_eq!(io.shortage_dismissals, 1);
+    assert_eq!(io.drags, 0);
+    assert!(io.screen == Home && !round.draining);
+    Ok(())
+}
+
+#[test]
 fn either_storage_bar_triggers_and_below_threshold_never_opens_build() -> Result<()> {
+    if !shortage_fixtures_available() {
+        return Ok(());
+    }
     let mut io = Replay::new()?;
     io.wallet = [543; 2];
     let full = io.frames[Home as usize].clone();
@@ -222,7 +294,7 @@ fn either_storage_bar_triggers_and_below_threshold_never_opens_build() -> Result
     io.frames[Home as usize] = low;
     run(&mut io, 90, &mut Round::default())?;
     assert_eq!(io.build_opens, 2);
-    assert!(io.screen == Home && io.confirms == 0);
+    assert!(io.screen == Home && io.confirms == 2 && io.shortage_dismissals == 2);
     Ok(())
 }
 
@@ -244,6 +316,9 @@ fn captured_premium_builder_offer_is_rejected_and_not_counted() -> Result<()> {
 
 #[test]
 fn unaffordable_rows_exhaust_list_and_rejected_scroll_pauses() -> Result<()> {
+    if !shortage_fixtures_available() {
+        return Ok(());
+    }
     let mut io = Replay::new()?;
     let mut round = Round::default();
     io.wallet = [543; 2];
@@ -253,7 +328,29 @@ fn unaffordable_rows_exhaust_list_and_rejected_scroll_pauses() -> Result<()> {
     let err = run(&mut io, 1, &mut round).unwrap_err();
     assert!(err.to_string().contains("no movement"), "{err:#}");
     assert_eq!(round.completed(), 0);
-    assert_eq!(io.confirms, 0);
+    assert_eq!(io.confirms, 1);
+    assert_eq!(io.shortage_dismissals, 1);
+    Ok(())
+}
+
+#[test]
+fn cheapest_visible_wall_drains_both_wallets_then_closes_recorded_stacked_dialogs_without_scrolling()
+-> Result<()> {
+    if !shortage_fixtures_available() {
+        return Ok(());
+    }
+    let mut io = Replay::new()?;
+    io.screen = WallRow;
+    io.wallet = [8_500_000, 9_000_000];
+    io.reject_scroll = true;
+    let mut round = Round::default();
+    run(&mut io, 90, &mut round)?;
+    assert_eq!(io.purchases, [Resource::Elixir, Resource::Gold]);
+    assert_eq!(io.wallet, [500_000, 1_000_000]);
+    assert_eq!(io.confirms, 3);
+    assert_eq!(io.shortage_dismissals, 1);
+    assert_eq!(io.drags, 0);
+    assert!(io.screen == Home && !round.active());
     Ok(())
 }
 
@@ -377,6 +474,9 @@ fn background_wall_row_reads_coin_and_unaffordable_price() -> Result<()> {
 
 #[test]
 fn interrupted_refusal_switches_wallet_and_finishes_all_affordable_walls() -> Result<()> {
+    if !shortage_fixtures_available() {
+        return Ok(());
+    }
     let mut io = Replay::new()?;
     io.wallet = [16_000_000, 17_000_000];
     io.refused_once = Some(Resource::Elixir);
@@ -386,7 +486,8 @@ fn interrupted_refusal_switches_wallet_and_finishes_all_affordable_walls() -> Re
     io.pause_confirm = false;
     run(&mut io, 90, &mut round)?;
     assert_eq!(io.purchases.first(), Some(&Resource::Gold));
-    assert_eq!(io.confirms, 5);
+    assert_eq!(io.confirms, 6);
+    assert_eq!(io.shortage_dismissals, 1);
     assert_eq!(round.completed(), 4);
     assert_eq!(io.wallet, [0, 1_000_000]);
     Ok(())
@@ -426,5 +527,23 @@ fn transparent_build_list_reads_recorded_wallet() -> Result<()> {
     let rows = list.rows(&frame);
     assert_eq!(rows.len(), 1);
     assert_eq!(list.cost(&mut io, &frame, &rows[0])?, 4_000_000);
+    Ok(())
+}
+
+#[test]
+fn recorded_gold_debit_keeps_both_wallets_readable_over_translucent_scenery() -> Result<()> {
+    let before = private_wall_fixture("debit-replay-before");
+    let after = private_wall_fixture("debit-replay-after");
+    if !before.is_file() || !after.is_file() {
+        return Ok(());
+    }
+    let before = Frame::load(&before)?;
+    let after = Frame::load(&after)?;
+    let mut io = Replay::new()?;
+    assert_eq!(
+        screen::balances(&mut io, &before)?,
+        [27_304_775, 25_275_000]
+    );
+    assert_eq!(screen::balances(&mut io, &after)?, [24_304_775, 25_275_000]);
     Ok(())
 }

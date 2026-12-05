@@ -17,7 +17,7 @@ pub(in crate::home::attack) struct ScoutedHalf {
     routes: Vec<Route>,
 }
 
-impl Perimeter {
+impl Perimeter<'_> {
     pub(in crate::home::attack) fn save_half(
         &self,
         frame: &Frame,
@@ -60,6 +60,22 @@ impl ScoutedHalf {
             offset[1] - self.camera.offset[1],
         ]
     }
+}
+
+// A short drag can coast farther than its input distance. Use the last
+// measured displacement per axis to avoid oscillating across the scout view.
+fn return_drag(shift: Point, last_motion: Option<(Point, Point)>) -> Point {
+    std::array::from_fn(|axis| {
+        let scale = last_motion.map_or(1., |(travel, movement)| {
+            if movement[axis].abs() > 0.018 && movement[axis] * travel[axis] > 0. {
+                (travel[axis] / movement[axis]).clamp(0.25, 1.)
+            } else {
+                1.
+            }
+        });
+        let limit = [0.17, 0.20][axis];
+        (-shift[axis] * scale).clamp(-limit, limit)
+    })
 }
 
 // The boundary disappears when troops deploy. Keep the scout images and their actual
@@ -116,6 +132,7 @@ impl BattleMap {
         let mut offset = self.locate(&thumbnail(&frame), half)?;
         let mut stopped = false;
         let mut drags = 0;
+        let mut last_motion = None;
         loop {
             let (target, other) = self.views(half);
             let shift = target.shift(offset);
@@ -131,7 +148,10 @@ impl BattleMap {
             }
             let near_anchor = shift[0].abs() <= 1. / target.camera.image.width as f64
                 && shift[1].abs() <= 1. / target.camera.image.height as f64;
-            if stopped || near_anchor {
+            if stopped || near_anchor || drags == 4 {
+                // Inertia can keep the map moving around the requested view.
+                // At the drag limit, use the same verified partial-route check
+                // as a stationary endpoint before sending another deployment.
                 let other_shift = other.shift(offset);
                 ensure!(
                     near_anchor || shift[0].hypot(shift[1]) <= other_shift[0].hypot(other_shift[1]),
@@ -142,19 +162,12 @@ impl BattleMap {
                 }
                 return Ok(frame);
             }
-            if drags == 4 {
-                bail!(
-                    "Could not reach the scouted {half:?} sites after four drags (view displacement {shift:?})"
-                );
-            }
-            let travel = [
-                (-shift[0]).clamp(-0.17, 0.17),
-                (-shift[1]).clamp(-0.20, 0.20),
-            ];
+            let travel = return_drag(shift, last_motion);
             let (next, image, next_offset) =
                 settled_pan(io, half, travel, offset, |now| self.locate(now, half))?;
-            stopped =
-                (next_offset[0] - offset[0]).abs() + (next_offset[1] - offset[1]).abs() <= 0.018;
+            let movement = [next_offset[0] - offset[0], next_offset[1] - offset[1]];
+            stopped = movement[0].abs() + movement[1].abs() <= 0.018;
+            last_motion = Some((travel, movement));
             drags += 1;
             self.last_pan = Some(CameraView {
                 image,
@@ -208,5 +221,26 @@ impl Route {
         Ok((0..self.points.len())
             .map(|i| visible[i * visible.len() / self.points.len()])
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_pan_accounts_for_recorded_vertical_overshoot() {
+        // Replay 1796297300745 sent a 120px upward drag on a 1080px view,
+        // then needed 105px in the opposite direction. Repeating the full
+        // correction bounced between the same two displacements.
+        let initial_shift = [0., 120. / 1080.];
+        let first = return_drag(initial_shift, None);
+        let remaining = [0., -105. / 1080.];
+        let movement = [0., remaining[1] - initial_shift[1]];
+        let second = return_drag(remaining, Some((first, movement)));
+        assert_eq!(second[0], 0.);
+        assert!((second[1] * 1080. - 56.).abs() < 0.01);
+        let measured_gain = movement[1] / first[1];
+        assert!((remaining[1] + second[1] * measured_gain).abs() < 1. / 1080.);
     }
 }

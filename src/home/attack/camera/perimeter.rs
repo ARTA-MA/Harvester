@@ -1,3 +1,4 @@
+use super::super::{opponent::Opponent, scout_visible, troops, vision};
 use super::{
     CameraChange, HomeIo, Motion, Point, battle_hud, boundary_ridges, camera_change,
     confirmed_view, rgb, same_surface,
@@ -40,9 +41,14 @@ fn maximum_zoom(io: &mut impl HomeIo, mut frame: Frame) -> Result<Frame> {
                 saw_zoom_out = true;
             }
             CameraChange::Stationary(next) if saw_zoom_out => return Ok(next),
+            CameraChange::Unclassified(next) if saw_zoom_out => {
+                // A fractional last step may settle below the directional matcher's
+                // resolution. Send another outward input from this view and still
+                // require a stationary result before declaring the endpoint.
+                frame = next;
+            }
             CameraChange::Stationary(next) | CameraChange::Unclassified(next) => {
-                // Scenery can obscure a fractional last wheel step. Establish a
-                // known zoom-in from the settled view, then prove zoom-out and its limit.
+                // No outward movement confirmed yet. Prove that the wheel works.
                 io.step("Around the Base / verify zoom works at its limit");
                 io.zoom([0.5, 0.46], 2)?;
                 frame = confirmed_view(io, &next, Motion::ZoomIn)?
@@ -114,7 +120,14 @@ fn settled_pan(
     bail!("The requested camera drag did not produce a settled, registered battlefield")
 }
 
-pub(in crate::home::attack) struct Perimeter {
+struct BorderProbe<'a> {
+    opponent: &'a Opponent,
+    card: troops::Card,
+    remaining: u8,
+}
+
+pub(in crate::home::attack) struct Perimeter<'a> {
+    probe: Option<BorderProbe<'a>>,
     sites: [Vec<Site>; 4],
     slope: f64,
     offset: Point,
@@ -126,8 +139,13 @@ fn thumbnail(frame: &Frame) -> Frame {
     resize_area(frame, 256, 144)
 }
 
-impl Perimeter {
-    pub(in crate::home::attack) fn start(io: &mut impl HomeIo, frame: Frame) -> Result<Self> {
+impl<'a> Perimeter<'a> {
+    pub(in crate::home::attack) fn start(
+        io: &mut impl HomeIo,
+        frame: Frame,
+        opponent: &'a Opponent,
+        card: troops::Card,
+    ) -> Result<(Self, Frame)> {
         ensure!(
             battle_hud(&frame),
             "The battle HUD disappeared before camera setup"
@@ -137,23 +155,38 @@ impl Perimeter {
             battle_hud(&frame),
             "Maximum zoom did not leave a readable battle HUD"
         );
-        Ok(Self::survey(&frame))
+        let mut map = Self::empty(&frame);
+        map.probe = Some(BorderProbe {
+            opponent,
+            card,
+            remaining: 3,
+        });
+        let frame = map.observe(io, frame)?;
+        Ok((map, frame))
     }
 
+    #[cfg(test)]
     fn survey(frame: &Frame) -> Self {
-        let mut map = Self {
+        let mut map = Self::empty(frame);
+        map.record(frame);
+        map
+    }
+
+    fn empty(frame: &Frame) -> Self {
+        Self {
+            probe: None,
             sites: Default::default(),
             slope: 0.75 * frame.width as f64 / frame.height as f64,
             offset: [0., 0.],
             reference: thumbnail(frame),
             half: None,
-        };
-        map.record(frame);
-        map
+        }
     }
 
-    fn record(&mut self, frame: &Frame) {
-        for run in boundary_ridges(frame, true) {
+    fn record(&mut self, frame: &Frame) -> bool {
+        let runs = boundary_ridges(frame, true);
+        let visible = !runs.is_empty();
+        for run in runs {
             let edge = match (run.slope > 0., run.outward < 0) {
                 (false, true) => NW,
                 (true, true) => NE,
@@ -184,6 +217,7 @@ impl Perimeter {
                 (a.world[0] - b.world[0]).abs() < 0.0015 && (a.world[1] - b.world[1]).abs() < 0.005
             });
         }
+        visible
     }
 
     fn signed_slope(&self, edge: usize) -> f64 {
@@ -262,6 +296,97 @@ impl Perimeter {
         Ok(())
     }
 
+    // A card can remain selected while the game hides its red overlay. Probe
+    // only a positively identified scouting HUD control, never open terrain.
+    fn observe(&mut self, io: &mut impl HomeIo, frame: Frame) -> Result<Frame> {
+        if self.record(&frame) {
+            return Ok(frame);
+        }
+        self.reveal_border(io, frame, None)
+    }
+
+    fn reveal_border(
+        &mut self,
+        io: &mut impl HomeIo,
+        mut frame: Frame,
+        half: Option<Half>,
+    ) -> Result<Frame> {
+        let Some(probe) = self.probe.as_mut() else {
+            return Ok(frame);
+        };
+        if probe.remaining == 0 || !battle_hud(&frame) || !scout_visible(&frame) {
+            return Ok(frame);
+        }
+        probe.opponent.verify(&frame)?;
+        let Some(coin) = vision::find(
+            &frame,
+            include_bytes!("../../../../assets/home/walls/hud-gold.png"),
+            [0.92, 0., 1., 0.105],
+            0.87,
+        ) else {
+            return Ok(frame);
+        };
+        let card = probe.card;
+        let opponent = probe.opponent;
+        if troops::observed_count(io, &frame, &card)? != Some(card.count) {
+            return Ok(frame);
+        }
+        probe.remaining -= 1;
+        let last_probe = probe.remaining == 0;
+        io.step("Around the Base / reveal hidden border at the upper-right gold icon");
+        io.tap(coin.center)?;
+        for _ in 0..5 {
+            io.wait(Duration::from_millis(100))?;
+            frame = io.frame()?;
+            ensure!(
+                battle_hud(&frame),
+                "Battle HUD changed during the border check"
+            );
+            opponent.verify(&frame)?;
+            // Register the frame before saving sites, including any late pan motion.
+            let offset = self.frame_offset(&frame)?;
+            self.offset = offset;
+            self.reference = thumbnail(&frame);
+            if self.record(&frame)
+                && half.is_none_or(|half| self.verify_visible_routes(&frame, half).is_ok())
+            {
+                break;
+            }
+        }
+        ensure!(
+            troops::observed_count(io, &frame, &card)? == Some(card.count),
+            "Troop count changed during the border check"
+        );
+        if last_probe && self.sites.iter().all(Vec::is_empty) && scout_visible(&frame) {
+            return Err(super::super::UnmappedScout.into());
+        }
+        Ok(frame)
+    }
+
+    pub(in crate::home::attack) fn survey_failure(
+        &self,
+        io: &mut impl HomeIo,
+        cause: anyhow::Error,
+    ) -> anyhow::Error {
+        // Only the scouting map owns a probe. Recheck the opponent, the Next
+        // control, and the original stack before handing back to matchmaking.
+        let mut verify = || -> Result<bool> {
+            let Some(probe) = &self.probe else {
+                return Ok(false);
+            };
+            let frame = io.frame()?;
+            Ok(scout_visible(&frame)
+                && battle_hud(&frame)
+                && probe.opponent.verify(&frame).is_ok()
+                && troops::observed_count(io, &frame, &probe.card)? == Some(probe.card.count))
+        };
+        match verify() {
+            Ok(true) => super::super::UnmappedScout.into(),
+            Ok(false) => cause,
+            Err(error) => error.context(cause),
+        }
+    }
+
     fn pan(&mut self, io: &mut impl HomeIo, half: Half) -> Result<(Frame, bool)> {
         let start = self.offset;
         let (frame, reference, offset) =
@@ -271,7 +396,7 @@ impl Perimeter {
             })?;
         self.offset = offset;
         self.reference = reference;
-        self.record(&frame);
+        let frame = self.observe(io, frame)?;
         Ok((
             frame,
             (offset[0] - start[0]).abs() + (offset[1] - start[1]).abs() > 0.018,
@@ -320,6 +445,10 @@ impl Perimeter {
             (0.025..0.975).contains(&x) && (0.055..0.81).contains(&y),
             "The {half:?} end of the deployment perimeter is outside the playable view"
         );
+        self.verify_visible_routes(frame, half)
+    }
+
+    fn verify_visible_routes(&self, frame: &Frame, half: Half) -> Result<()> {
         self.points(frame, half, 6, false)
             .context("Scouting the troop line")?;
         self.points(frame, half, 6, true)
@@ -355,7 +484,10 @@ impl Perimeter {
                     Half::UpperRight
                 };
                 for _ in 0..3 {
-                    let (_, changed) = self.pan(io, other)?;
+                    let (other_view, changed) = self.pan(io, other)?;
+                    if self.half_visible(&other_view, half).is_ok() {
+                        return Ok(other_view);
+                    }
                     if self.levels().is_some() || !changed {
                         break;
                     }
@@ -364,7 +496,12 @@ impl Perimeter {
                 moved = false;
                 continue;
             }
-            if self.half_visible(&frame, half).is_ok() {
+            // A corner can remain clipped at the camera limit even when
+            // both routes have enough visible, verified ground.
+            let visible = self.half_visible(&frame, half);
+            let clipped_routes =
+                !shift && visible.is_err() && self.verify_visible_routes(&frame, half).is_ok();
+            if visible.is_ok() || clipped_routes {
                 if !moved {
                     // A camera already against the edge must still accept a
                     // gesture. Prove a move away and back before using this view.
@@ -377,7 +514,11 @@ impl Perimeter {
                     ensure!(away, "The map stayed stationary in both pan directions");
                     let (restored, back) = self.pan(io, half)?;
                     ensure!(back, "The map did not move back toward the deployment half");
-                    self.half_visible(&restored, half)?;
+                    if clipped_routes {
+                        self.verify_visible_routes(&restored, half)?;
+                    } else {
+                        self.half_visible(&restored, half)?;
+                    }
                     self.half = Some(half);
                     return Ok(restored);
                 }
@@ -385,10 +526,23 @@ impl Perimeter {
                 return Ok(frame);
             }
             if !shift {
-                return self.half_visible(&frame, half).map(|_| frame);
+                // A few red fragments can suppress the ordinary hidden-border
+                // probe even when neither route can be used at the camera limit.
+                let frame = self.reveal_border(io, frame, Some(half))?;
+                if self.verify_visible_routes(&frame, half).is_ok() {
+                    return Ok(frame);
+                }
+                return visible
+                    .map(|_| frame)
+                    .map_err(|error| self.survey_failure(io, error));
             }
         }
-        bail!("The requested half of the perimeter could not be verified after four camera drags")
+        Err(self.survey_failure(
+            io,
+            anyhow::anyhow!(
+                "The requested half of the perimeter could not be verified after four camera drags"
+            ),
+        ))
     }
 
     pub(in crate::home::attack) fn points(

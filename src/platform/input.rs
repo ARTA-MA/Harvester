@@ -21,6 +21,8 @@ use windows_sys::Win32::{
 };
 
 mod gesture;
+mod mouse;
+pub use mouse::foreground_tap;
 mod touch;
 pub use gesture::{WindowGesture, dispatch_gesture, frame_anchor, game_focused, gesture_target};
 pub use touch::{touch_drag, touch_frame};

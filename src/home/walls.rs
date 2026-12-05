@@ -40,13 +40,6 @@ struct Purchase {
     confirmed: bool,
     refused: Option<Refusal>,
 }
-impl Purchase {
-    fn settled(self, now: [i64; 2]) -> bool {
-        let mut expected = self.before;
-        expected[self.resource as usize] -= self.price;
-        now == expected
-    }
-}
 
 /// Worker-session checkpoint. A paused Confirm is reconciled before any new
 /// action, including when the window disappeared during the original tap.
@@ -55,6 +48,7 @@ pub struct Round {
     completed: u32,
     pending: Option<Purchase>,
     draining: bool,
+    probing_shortage: bool,
     // A shortage at this price can still allow a cheaper wall.
     rejected_price: [Option<i64>; 2],
     busy: [bool; 2],
@@ -64,6 +58,14 @@ impl Round {
         r.balance(balances) >= cost
             && !self.busy[r as usize]
             && self.rejected_price[r as usize].is_none_or(|limit| cost < limit)
+    }
+
+    fn can_try(&self, resource: Resource, balances: [i64; 2], cost: i64) -> bool {
+        if self.probing_shortage {
+            resource.balance(balances) < cost && !self.busy[resource as usize]
+        } else {
+            self.eligible(resource, balances, cost)
+        }
     }
 
     pub fn can_resume_from(&self, f: &Frame) -> bool {
@@ -189,11 +191,23 @@ fn dismiss_refusal(io: &mut impl HomeIo, round: &mut Round, f: &Frame) -> Result
         io.tap(close)?;
     }
     let mut stable = 0;
+    let mut closed_confirmation = false;
     for _ in 0..14 {
         let view = frame_after(io, 150)?;
-        if refusal(&view).is_none()
-            && !screen::dialog(&view)
-            && (screen::header(&view).is_some() || screen::home(&view))
+        if refusal(&view).is_some() {
+            stable = 0;
+            continue;
+        }
+        if screen::dialog(&view) {
+            stable = 0;
+            if !closed_confirmation && let Some(close) = screen::dialog_close(&view) {
+                io.step("Walls / close declined Wall confirmation");
+                io.tap(close)?;
+                closed_confirmation = true;
+            }
+            continue;
+        }
+        if (screen::header(&view).is_some() || screen::home(&view))
             && screen::balances(io, &view).is_ok_and(|n| n == purchase.before)
         {
             stable += 1;
@@ -250,15 +264,18 @@ fn settle(io: &mut impl HomeIo, round: &mut Round) -> Result<()> {
         if dismiss_refusal(io, round, &f)? {
             return Ok(());
         }
-        // Bright, normal HUD plus the exact same debit on two independent
-        // captures proves the transaction completed (the animated counter
-        // can otherwise briefly cross the expected balance).
+        // The exact debit on two independent captures proves the transaction
+        // even if the other storage bar is obscured or the counter animates.
+        let expected = p.resource.balance(p.before) - p.price;
         let valid = !screen::dialog(&f) && (screen::header(&f).is_some() || screen::home(&f));
-        if valid && screen::balances(io, &f).is_ok_and(|n| p.settled(n)) {
+        if valid && screen::balance(io, &f, p.resource).is_ok_and(|n| n == expected) {
             matches += 1;
             if matches == 2 {
                 // A free purchase proves the builder is available again.
                 round.busy = [false; 2];
+                let mut after = p.before;
+                after[p.resource as usize] = expected;
+                round.probing_shortage = after.into_iter().all(|n| n < p.price);
                 round.completed += 1;
                 round.pending = None;
                 return Ok(());
@@ -348,9 +365,12 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
     let balances = screen::balances(io, frame)?;
     for row in rows {
         let cost = list.cost(io, frame, &row)?;
+        // With Build sorted by minimum cost, the first visible Wall is the
+        // cheapest remaining upgrade. Check its gem offer on this page.
+        round.probing_shortage = balances.into_iter().all(|n| n < cost);
         if !Resource::ALL
             .into_iter()
-            .any(|r| round.eligible(r, balances, cost))
+            .any(|r| round.can_try(r, balances, cost))
         {
             continue;
         }
@@ -385,10 +405,14 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
         );
         let best = offers
             .into_iter()
-            .filter(|(r, _)| round.eligible(*r, before, cost))
+            .filter(|(r, _)| round.can_try(*r, before, cost))
             .max_by_key(|(r, _)| r.balance(before));
         if let Some((resource, point)) = best {
-            io.step("Walls / open upgrade with selected resource");
+            io.step(if round.probing_shortage {
+                "Walls / check for the resource gem offer"
+            } else {
+                "Walls / open upgrade with selected resource"
+            });
             round.pending = Some(Purchase {
                 resource,
                 before,
@@ -451,12 +475,19 @@ pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()>
         }
         round.rejected_price = [None; 2];
         round.busy = [false; 2];
+        round.probing_shortage = false;
         round.draining = true;
     }
     if round.pending.is_some() {
         settle(io, round)?
     }
     loop {
+        if round.probing_shortage && round.rejected_price.iter().any(Option::is_some) {
+            return_to_village(io)?;
+            round.draining = false;
+            io.step("Walls / both wallets exhausted; resource gem offer dismissed");
+            return Ok(());
+        }
         if round.busy == [true, true] {
             return_to_village(io)?;
             round.draining = false;
@@ -476,9 +507,10 @@ pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()>
                 attempted = true;
                 break;
             }
-            // Selection can recenter the village; re-acquire the panel before scrolling.
-            let now = io.frame()?;
-            if down || !saw_start {
+            // The final wall group can disappear after its last upgrade.
+            // End the round here if the last verified price exhausted both wallets.
+            if !round.probing_shortage && (down || !saw_start) {
+                let now = io.frame()?;
                 if let Some(next) = page(io, &now, down)? {
                     f = next;
                     continue;

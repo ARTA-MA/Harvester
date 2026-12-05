@@ -183,7 +183,10 @@ impl Budget {
             self.skips = 0;
             return Decision::Match;
         }
-        if self.skips >= cfg.max_skips {
+        self.skip(cfg.max_skips)
+    }
+    pub(crate) fn skip(&mut self, max_skips: i64) -> Decision {
+        if self.skips >= max_skips {
             self.skips = 0;
             return Decision::PauseBudget;
         }

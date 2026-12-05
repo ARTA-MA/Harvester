@@ -109,7 +109,10 @@ struct NativeFlow<'a> {
     control: &'a RuntimeControl,
     clock: Instant,
     check_progress: bool,
-    auto_attack: bool,
+    // Set only while skipping a verified, still-unstarted scout with no border.
+    skip_only: Option<crate::home::attack::AttackSession>,
+    reveal: flow::Reveal,
+    clicked_scout: Option<crate::home::attack::AttackSession>,
     visible_next: Option<([usize; 2], [i32; 2])>,
     last_frame: Option<Frame>,
     last_input: Option<([i64; 2], [[Frame; 2]; 2])>,
@@ -124,33 +127,41 @@ impl FlowIo for NativeFlow<'_> {
     fn sleep(&mut self, seconds: f64) {
         thread::sleep(Duration::from_secs_f64(seconds));
     }
-    fn panel_visible(&mut self) -> Result<bool> {
-        let frame = self.target.sample_frame()?;
-        let has_loot = imaging::loot_boxes(&frame).is_some();
-        let size = self.target.frame_size;
-        self.visible_next = has_loot
-            .then(|| crate::home::attack::next_button(&frame))
-            .flatten()
-            .map(|p| {
-                (
-                    size,
-                    [
-                        (p[0] * size[0] as f64) as i32,
-                        (p[1] * size[1] as f64) as i32,
-                    ],
-                )
-            });
-        Ok(has_loot)
+    fn ready_for_next(&mut self, expected: [i64; 2]) -> Result<bool> {
+        Ok(
+            self.sample(Some(expected))? == Sample::Panel(Some(expected))
+                && self.skip_only.as_ref().is_none_or(|scout| {
+                    self.last_frame
+                        .as_ref()
+                        .is_some_and(|frame| scout.same_scout(frame))
+                }),
+        )
     }
     fn sample(&mut self, unchanged: Option<[i64; 2]>) -> Result<Sample> {
         platform::wait_for_game_click(self.target.game, || self.control.is_active());
         let frame = self.target.sample_frame()?;
+        self.visible_next = None;
         let Some((wide, narrow)) = imaging::loot_crops(&frame)? else {
+            self.reveal.ready(self.now(), false);
             return Ok(Sample::NoPanel);
         };
-        if !self.alive() {
+        let Some(point) = crate::home::attack::next_button(&frame) else {
+            self.reveal.ready(self.now(), false);
+            return Ok(Sample::Panel(None));
+        };
+        // At reveal time the icon boxes grow with saturation, clipping trailing
+        // digits across multiple captures. Allow the HUD transition to finish.
+        if !self.reveal.ready(self.now(), true) || !self.alive() {
             return Ok(Sample::Panel(None));
         }
+        let size = self.target.frame_size;
+        self.visible_next = Some((
+            size,
+            [
+                (point[0] * size[0] as f64) as i32,
+                (point[1] * size[1] as f64) as i32,
+            ],
+        ));
         let crops = [wide, narrow];
         // During click confirmation, unchanged pixels still depict the previous loot.
         // A replacement pair always receives three independent OCR calls.
@@ -162,6 +173,7 @@ impl FlowIo for NativeFlow<'_> {
                 .zip(old.iter().flatten())
                 .all(|(a, b)| a.width == b.width && a.height == b.height && a.bgr == b.bgr)
         {
+            self.last_frame = Some(frame);
             return Ok(Sample::Panel(Some(*previous)));
         }
         let pair = match self.ocr.read_pair(&crops[0], &crops[1]) {
@@ -174,14 +186,14 @@ impl FlowIo for NativeFlow<'_> {
                 None
             }
         };
-        if (self.check_progress || self.auto_attack) && pair.is_some() {
+        if pair.is_some() {
             self.last_frame = Some(frame);
         }
         self.last_input = pair.map(|pair| (pair, crops));
         Ok(Sample::Panel(pair))
     }
     fn progress_base(&mut self) -> Result<ProgressCheck> {
-        if !self.check_progress {
+        if !self.check_progress || self.skip_only.is_some() {
             return Ok(ProgressCheck::Ordinary);
         }
         let Some(frame) = self.last_frame.as_ref() else {
@@ -211,7 +223,16 @@ impl FlowIo for NativeFlow<'_> {
         }
         Ok(ProgressCheck::Verified(first.reason()))
     }
-    fn touch_available(&self) -> bool {
+    fn replacement_verified(&self) -> bool {
+        self.clicked_scout
+            .as_ref()
+            .zip(self.last_frame.as_ref())
+            .is_some_and(|(previous, frame)| {
+                crate::home::attack::AttackSession::qualified(frame).is_ok()
+                    && !previous.same_scout(frame)
+            })
+    }
+    fn foreground_available(&self) -> bool {
         platform::game_focused(self.target.game)
     }
     fn click(&mut self, route: NextRoute) -> Result<bool> {
@@ -220,14 +241,23 @@ impl FlowIo for NativeFlow<'_> {
             return Ok(false);
         }
         let active = || self.control.is_active();
-        let Some((size, point)) = self.visible_next else {
-            anyhow::bail!(
-                "Next button image was not visible on the current opponent. Resume when Next is visible"
-            );
+        let Some((size, point)) = self.visible_next.take() else {
+            return Ok(false);
         };
+        self.clicked_scout = self
+            .last_frame
+            .as_ref()
+            .and_then(|frame| crate::home::attack::AttackSession::qualified(frame).ok());
         match route {
-            NextRoute::Touch => platform::touch_frame(game, size, &[point], active),
-            NextRoute::Window(target) => {
+            NextRoute::Foreground => platform::foreground_tap(game, size, point, active),
+            NextRoute::WindowTap(target) => platform::dispatch_gesture(
+                game,
+                target as HWND,
+                size,
+                platform::WindowGesture::Tap(point),
+                active,
+            ),
+            NextRoute::WindowHold(target) => {
                 let anchor = platform::frame_anchor(game, size, point)?;
                 crate::diagnostics::input("hold", "window", size, &[point], 0, || {
                     platform::dispatch_next(game, target as HWND, anchor, active)
@@ -239,6 +269,8 @@ impl FlowIo for NativeFlow<'_> {
 
 #[derive(Default)]
 struct SearchState {
+    skips_before_match: i64,
+    unmappable: Option<crate::home::attack::AttackSession>,
     budget: Budget,
     total: u64,
     cached_target: Option<usize>,
@@ -246,11 +278,13 @@ struct SearchState {
     retried_next: Option<[i64; 2]>,
 }
 struct PendingSkip {
+    scout: Option<crate::home::attack::AttackSession>,
     target: usize,
     pair: [i64; 2],
 }
 impl SearchState {
     fn confirmed(&mut self, target: usize, now: f64, report: &mut impl FnMut(RuntimeEvent)) {
+        self.unmappable = None;
         self.retried_next = None;
         self.cached_target = Some(target);
         self.budget.clicked(now);
@@ -298,7 +332,16 @@ fn inspect_base(
         }
     };
     if let Some(pending) = state.pending.take() {
-        if !saw_clouds && pair == pending.pair {
+        let same_scout = pending
+            .scout
+            .as_ref()
+            .zip(io.last_frame.as_ref())
+            .is_some_and(|(scout, frame)| scout.same_scout(frame));
+        if !saw_clouds && same_scout && pair != pending.pair {
+            // The input was posted, but the same opponent now has a corrected
+            // loot reading. Evaluate it without charging the skip budget.
+            state.retried_next = None;
+        } else if !saw_clouds && pair == pending.pair {
             if state.retried_next == Some(pair) {
                 return Ok(Outcome::Failure(
                     "Next still has no visible effect after retry".into(),
@@ -315,7 +358,15 @@ fn inspect_base(
             gold: pair[0],
             elixir: pair[1],
         });
-        let progress = if cfg.matches(pair) {
+        let skip_unmapped = state.unmappable.as_ref().is_some_and(|scout| {
+            io.last_frame
+                .as_ref()
+                .is_some_and(|frame| scout.same_scout(frame))
+        });
+        if !skip_unmapped {
+            state.unmappable = None;
+        }
+        let progress = if skip_unmapped || cfg.matches(pair) {
             None
         } else {
             match io.progress_base()? {
@@ -327,8 +378,17 @@ fn inspect_base(
         if !io.alive() {
             return Ok(Outcome::Continue);
         }
-        match state.budget.decide(cfg, Some(pair), progress.is_some()) {
-            Decision::Progress | Decision::Match => return Ok(Outcome::Matched { pair, progress }),
+        let prior_skips = state.budget.skips;
+        let decision = if skip_unmapped {
+            state.budget.skip(cfg.max_skips)
+        } else {
+            state.budget.decide(cfg, Some(pair), progress.is_some())
+        };
+        match decision {
+            Decision::Progress | Decision::Match => {
+                state.skips_before_match = prior_skips;
+                return Ok(Outcome::Matched { pair, progress });
+            }
             Decision::PauseBudget => {
                 return Ok(Outcome::Pause(format!("hit max_skips={}", cfg.max_skips)));
             }
@@ -342,7 +402,10 @@ fn inspect_base(
         if let Some(index) = targets.iter().position(|&h| Some(h) == state.cached_target) {
             targets[..=index].rotate_right(1);
         }
-        match flow::click_and_confirm(io, &targets, pair)? {
+        io.skip_only = state.unmappable.take();
+        let click = flow::click_and_confirm(io, &targets, pair, state.retried_next == Some(pair));
+        state.unmappable = io.skip_only.take();
+        match click? {
             ClickResult::Accepted(target) => {
                 state.confirmed(target, io.now(), report);
                 break;
@@ -355,10 +418,15 @@ fn inspect_base(
                 pair = replacement;
             }
             ClickResult::Changed(target) | ClickResult::Cancelled(target) => {
-                state.pending = target.map(|target| PendingSkip { target, pair });
+                state.pending = target.map(|target| PendingSkip {
+                    scout: io.clicked_scout.take(),
+                    target,
+                    pair,
+                });
                 break;
             }
             ClickResult::Progress(reason) => {
+                state.skips_before_match = state.budget.skips;
                 return Ok(Outcome::Matched {
                     pair,
                     progress: Some(reason),
@@ -561,7 +629,9 @@ fn search(
                 control,
                 clock,
                 check_progress: cfg.auto_attack && cfg.stop_on_progress_base,
-                auto_attack: cfg.auto_attack,
+                skip_only: None,
+                reveal: Default::default(),
+                clicked_scout: None,
                 visible_next: None,
                 last_frame: None,
                 last_input: None,

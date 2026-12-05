@@ -1,7 +1,7 @@
 pub mod config;
 #[cfg(windows)]
 pub mod diagnostics;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod home;
 pub mod imaging;
 pub mod logic;
@@ -12,4 +12,7 @@ pub use paths::package_root;
 pub mod platform;
 #[cfg(windows)]
 pub mod runtime;
+#[cfg(all(test, not(windows)))]
+#[path = "runtime/flow.rs"]
+mod search_flow;
 pub mod statistics;

@@ -4,6 +4,20 @@ use anyhow::Result;
 const FRAME_PERIOD: f64 = 1.0 / 60.0;
 const CLICK_TIMEOUT: f64 = 2.5;
 
+#[derive(Default)]
+pub(crate) struct Reveal {
+    since: Option<f64>,
+}
+impl Reveal {
+    pub(crate) fn ready(&mut self, now: f64, next_visible: bool) -> bool {
+        if !next_visible {
+            self.since = None;
+            return false;
+        }
+        now - *self.since.get_or_insert(now) >= 0.25
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sample {
     NoPanel,
@@ -20,8 +34,9 @@ pub(super) enum ProgressCheck {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NextRoute {
-    Touch,
-    Window(usize),
+    Foreground,
+    WindowHold(usize),
+    WindowTap(usize),
 }
 
 pub(super) trait FlowIo {
@@ -29,9 +44,10 @@ pub(super) trait FlowIo {
     fn alive(&self) -> bool;
     fn progress_base(&mut self) -> Result<ProgressCheck>;
     fn sleep(&mut self, seconds: f64);
-    fn panel_visible(&mut self) -> Result<bool>;
+    fn ready_for_next(&mut self, expected: [i64; 2]) -> Result<bool>;
     fn sample(&mut self, unchanged: Option<[i64; 2]>) -> Result<Sample>;
-    fn touch_available(&self) -> bool;
+    fn replacement_verified(&self) -> bool;
+    fn foreground_available(&self) -> bool;
     fn click(&mut self, route: NextRoute) -> Result<bool>;
 }
 
@@ -110,19 +126,24 @@ pub(super) fn click_and_confirm(
     io: &mut impl FlowIo,
     targets: &[usize],
     expected: [i64; 2],
+    retry: bool,
 ) -> Result<ClickResult> {
     let mut last_posted = None;
-    // Touch addresses the desktop point, so trying it once per child would
-    // only repeat the same unconfirmed input. Then try each actual HWND.
-    let touch = targets
+    // Alt+Tab may change focus between attempts. Check again on the verified retry.
+    let foreground = targets
         .first()
         .copied()
-        .filter(|_| io.touch_available())
-        .map(|target| (target, NextRoute::Touch));
-    let windows = targets
-        .iter()
-        .map(|&target| (target, NextRoute::Window(target)));
-    for (attempt, (target, route)) in touch.into_iter().chain(windows).enumerate() {
+        .filter(|_| io.foreground_available())
+        .map(|target| (target, NextRoute::Foreground));
+    // A queued hold can leave both the panel and loot unchanged. On the
+    // verified retry, use the short tap also used by the matchmaking menus.
+    let window_route = if retry {
+        NextRoute::WindowTap
+    } else {
+        NextRoute::WindowHold
+    };
+    let windows = targets.iter().map(|&target| (target, window_route(target)));
+    for (attempt, (target, route)) in foreground.into_iter().chain(windows).enumerate() {
         if !io.alive() {
             return Ok(ClickResult::Cancelled(last_posted));
         }
@@ -142,8 +163,8 @@ pub(super) fn click_and_confirm(
                 Sample::Panel(_) => return Ok(ClickResult::Changed(last_posted)),
             }
         }
-        if !io.panel_visible()? {
-            return Ok(last_posted.map_or(ClickResult::Changed(None), ClickResult::Accepted));
+        if !io.ready_for_next(expected)? {
+            return Ok(ClickResult::Changed(last_posted));
         }
         if !io.alive() {
             return Ok(ClickResult::Cancelled(last_posted));
@@ -166,7 +187,14 @@ pub(super) fn click_and_confirm(
             };
             let changed = pair.filter(|value| *value != expected);
             if let StableStep::Stable(pair) = replacement.step(io.now(), changed, true) {
-                return Ok(ClickResult::NextBase { target, pair });
+                if io.replacement_verified() {
+                    return Ok(ClickResult::NextBase { target, pair });
+                }
+                // A correction on the same opponent may be followed by clouds
+                // from the original click. Wait out that input before rescanning.
+                if io.now() >= deadline {
+                    return Ok(ClickResult::Changed(None));
+                }
             }
             if started >= deadline {
                 break;
@@ -202,9 +230,12 @@ mod tests {
         hides_at: Option<f64>,
         progress: ProgressCheck,
         decline_first_click: bool,
-        try_touch: bool,
-        touches: usize,
+        try_foreground: bool,
+        foreground_clicks: usize,
+        routes: Vec<NextRoute>,
         reveal_at: f64,
+        preflight_lost: bool,
+        same_opponent: bool,
     }
     impl FlowIo for Fake {
         fn now(&self) -> f64 {
@@ -219,12 +250,14 @@ mod tests {
         fn sleep(&mut self, seconds: f64) {
             self.time += seconds;
         }
-        fn panel_visible(&mut self) -> Result<bool> {
+        fn ready_for_next(&mut self, _expected: [i64; 2]) -> Result<bool> {
             anyhow::ensure!(!self.fail_capture, "injected capture failure");
-            Ok(self.time >= self.reveal_at && self.hides_at.is_none_or(|time| self.time < time))
+            Ok(!self.preflight_lost
+                && self.time >= self.reveal_at
+                && self.hides_at.is_none_or(|time| self.time < time))
         }
         fn sample(&mut self, unchanged: Option<[i64; 2]>) -> Result<Sample> {
-            if !self.panel_visible()? {
+            if !self.ready_for_next([0; 2])? {
                 return Ok(Sample::NoPanel);
             }
             self.reads_at.push(self.time);
@@ -240,13 +273,20 @@ mod tests {
                 .pop_front()
                 .unwrap_or(Sample::Panel(Some([12, 34]))))
         }
-        fn touch_available(&self) -> bool {
-            self.try_touch
+        fn replacement_verified(&self) -> bool {
+            !self.same_opponent
+        }
+        fn foreground_available(&self) -> bool {
+            self.try_foreground
         }
         fn click(&mut self, route: NextRoute) -> Result<bool> {
-            let NextRoute::Window(target) = route else {
-                self.touches += 1;
-                return Ok(true);
+            self.routes.push(route);
+            let target = match route {
+                NextRoute::WindowHold(target) | NextRoute::WindowTap(target) => target,
+                NextRoute::Foreground => {
+                    self.foreground_clicks += 1;
+                    return Ok(true);
+                }
             };
             self.clicks.push((target, self.time));
             if self.decline_first_click && self.clicks.len() == 1 {
@@ -257,6 +297,40 @@ mod tests {
             }
             Ok(true)
         }
+    }
+
+    #[test]
+    fn fading_controls_reset_reveal_and_cancel_a_stale_first_skip() -> Result<()> {
+        let mut reveal = Reveal::default();
+        assert!(!reveal.ready(0., true));
+        assert!(!reveal.ready(0.20, false));
+        assert!(!reveal.ready(0.21, true));
+        assert!(reveal.ready(0.47, true));
+        let mut io = Fake {
+            preflight_lost: true,
+            ..Fake::default()
+        };
+        assert_eq!(
+            click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
+            ClickResult::Changed(None)
+        );
+        assert!(io.clicks.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn corrected_loot_for_the_same_opponent_does_not_count_as_a_new_base() -> Result<()> {
+        let mut io = Fake {
+            same_opponent: true,
+            transition: [Sample::Panel(Some([120, 340])); 200].into(),
+            ..Fake::default()
+        };
+        assert_eq!(
+            click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
+            ClickResult::Changed(None)
+        );
+        assert_eq!(io.clicks.len(), 1);
+        Ok(())
     }
 
     #[test]
@@ -318,7 +392,7 @@ mod tests {
             io.reveal_at = io.time + 1.0;
             assert!(matches!(scan(&mut io, 0.5, 2.0)?, Scan::Stable { .. }));
             assert_eq!(
-                click_and_confirm(&mut io, &[1], [12, 34])?,
+                click_and_confirm(&mut io, &[1], [12, 34], false)?,
                 ClickResult::Accepted(1)
             );
         }
@@ -339,7 +413,7 @@ mod tests {
                 ..Fake::default()
             };
             assert_eq!(
-                click_and_confirm(&mut io, &[1, 2], [12, 34])?,
+                click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
                 ClickResult::Changed(None)
             );
             assert_eq!(io.clicks, [(1, 0.0)]);
@@ -348,30 +422,87 @@ mod tests {
     }
 
     #[test]
-    fn ignored_foreground_touch_falls_back_to_the_window_after_verification() -> Result<()> {
+    fn ignored_foreground_mouse_falls_back_to_the_window_after_verification() -> Result<()> {
         let mut io = Fake {
-            try_touch: true,
+            try_foreground: true,
             accepted: Some(1),
             ..Fake::default()
         };
         assert_eq!(
-            click_and_confirm(&mut io, &[1], [12, 34])?,
+            click_and_confirm(&mut io, &[1], [12, 34], false)?,
             ClickResult::Accepted(1)
         );
-        assert_eq!(io.touches, 1);
+        assert_eq!(io.foreground_clicks, 1);
         assert_eq!(io.clicks.len(), 1);
         assert!(io.clicks[0].1 >= CLICK_TIMEOUT);
 
         let mut late = Fake {
-            try_touch: true,
+            try_foreground: true,
             transition: [Sample::NoPanel].into(),
             ..Fake::default()
         };
         assert_eq!(
-            click_and_confirm(&mut late, &[1], [12, 34])?,
+            click_and_confirm(&mut late, &[1], [12, 34], false)?,
             ClickResult::Accepted(1)
         );
         assert!(late.clicks.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn alt_tab_into_game_uses_foreground_on_retry_and_stops_after_transition() -> Result<()> {
+        let mut io = Fake::default();
+        assert_eq!(
+            click_and_confirm(&mut io, &[1], [12, 34], false)?,
+            ClickResult::Rejected
+        );
+        assert_eq!(io.routes, [NextRoute::WindowHold(1)]);
+        io.try_foreground = true;
+        io.transition.push_back(Sample::NoPanel);
+        assert_eq!(
+            click_and_confirm(&mut io, &[1], [12, 34], true)?,
+            ClickResult::Accepted(1)
+        );
+        assert_eq!(io.routes, [NextRoute::WindowHold(1), NextRoute::Foreground]);
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_holds_retry_with_short_taps_and_stop_on_transition_or_cancel() -> Result<()> {
+        let expected = [12, 34];
+        let mut io = Fake {
+            try_foreground: true,
+            ..Fake::default()
+        };
+        assert_eq!(
+            click_and_confirm(&mut io, &[1, 2], expected, false)?,
+            ClickResult::Rejected
+        );
+        assert_eq!(
+            io.routes,
+            [
+                NextRoute::Foreground,
+                NextRoute::WindowHold(1),
+                NextRoute::WindowHold(2)
+            ]
+        );
+        io.routes.clear();
+        io.accepted = Some(1);
+        assert_eq!(
+            click_and_confirm(&mut io, &[1, 2], expected, true)?,
+            ClickResult::Accepted(1)
+        );
+        assert_eq!(io.routes, [NextRoute::Foreground, NextRoute::WindowTap(1)]);
+
+        let mut cancelled = Fake {
+            cancel_at: Some(0.1),
+            ..Fake::default()
+        };
+        assert_eq!(
+            click_and_confirm(&mut cancelled, &[1, 2], expected, true)?,
+            ClickResult::Cancelled(Some(1))
+        );
+        assert_eq!(cancelled.routes, [NextRoute::WindowTap(1)]);
         Ok(())
     }
 
@@ -382,7 +513,7 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(
-            click_and_confirm(&mut io, &[1, 2], [12, 34])?,
+            click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
             ClickResult::Progress("progress base".into())
         );
         assert_eq!(io.clicks, [(1, 0.0)]);
@@ -408,7 +539,7 @@ mod tests {
         assert!((io.reads_at[2] - io.reads_at[0] - 0.120).abs() < 1.0e-8);
         let decision_at = io.time;
         assert_eq!(
-            click_and_confirm(&mut io, &[1, 2], [12, 34])?,
+            click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
             ClickResult::Accepted(1)
         );
         assert_eq!(io.clicks, [(1, decision_at)]);
@@ -484,7 +615,7 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(
-            click_and_confirm(&mut io, &[1, 2], [12, 34])?,
+            click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
             ClickResult::Accepted(1)
         );
         assert_eq!(io.clicks, [(1, 0.0)]);
@@ -493,7 +624,7 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(
-            click_and_confirm(&mut cancelled, &[1, 2], [12, 34])?,
+            click_and_confirm(&mut cancelled, &[1, 2], [12, 34], false)?,
             ClickResult::Cancelled(Some(1))
         );
         assert_eq!(cancelled.clicks, [(1, 0.0)]);
@@ -515,7 +646,7 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(
-            click_and_confirm(&mut io, &[1, 2], [12, 34])?,
+            click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
             ClickResult::NextBase {
                 target: 1,
                 pair: [80, 90]
@@ -543,7 +674,7 @@ mod tests {
                 }
             );
             assert_eq!(
-                click_and_confirm(&mut io, &[1, 2], [12, 34])?,
+                click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
                 ClickResult::Accepted(1)
             );
         }
@@ -559,7 +690,7 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(
-            click_and_confirm(&mut changed, &[1, 2], [12, 34])?,
+            click_and_confirm(&mut changed, &[1, 2], [12, 34], false)?,
             ClickResult::Changed(Some(1))
         );
         assert_eq!(changed.clicks, [(1, 0.0)]);
@@ -568,7 +699,7 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(
-            click_and_confirm(&mut absent, &[1], [12, 34])?,
+            click_and_confirm(&mut absent, &[1], [12, 34], false)?,
             ClickResult::Changed(None)
         );
         assert!(absent.clicks.is_empty());
@@ -577,7 +708,7 @@ mod tests {
             ..Fake::default()
         };
         assert_eq!(
-            click_and_confirm(&mut retry, &[1, 2], [12, 34])?,
+            click_and_confirm(&mut retry, &[1, 2], [12, 34], false)?,
             ClickResult::Accepted(2)
         );
         assert_eq!(retry.clicks, [(1, 0.0), (2, 2.5)]);

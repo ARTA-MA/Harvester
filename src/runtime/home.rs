@@ -1,4 +1,8 @@
-use super::{NativeFlow, Outcome, RuntimeEvent, SearchState, inspect_base};
+use super::{
+    NativeFlow, Outcome, RuntimeEvent, SearchState,
+    flow::{FlowIo, Sample},
+    inspect_base,
+};
 use crate::{
     config::{AttackType, Config},
     home::{HomeIo, attack, walls},
@@ -126,7 +130,7 @@ impl HomeIo for NativeHome<'_, '_> {
         }
         let at = self.point(point)?;
         let size = self.size.context("Missing game capture dimensions")?;
-        if !platform::touch_frame(self.io.target.game, size, &[at], || {
+        if !platform::foreground_tap(self.io.target.game, size, at, || {
             self.io.control.is_active()
         })? {
             self.send(WindowGesture::Tap(at), at)?;
@@ -142,6 +146,10 @@ impl HomeIo for NativeHome<'_, '_> {
         let at = self.point(point)?;
         let game = self.io.target.game;
         let target = platform::gesture_target(game, size, at)?;
+        if platform::foreground_tap(game, size, at, || self.io.control.is_active())? {
+            self.last_press = Some(Instant::now());
+            return Ok(());
+        }
         let anchor = platform::frame_anchor(game, size, at)?;
         ensure!(
             crate::diagnostics::input("hold", "window", size, &[at], 0, || {
@@ -165,6 +173,11 @@ impl HomeIo for NativeHome<'_, '_> {
         }
         let size = self.size.context("Missing game capture dimensions")?;
         for batch in points.chunks(256) {
+            if let [point] = batch {
+                self.next_contact()?;
+                self.tap(*point)?;
+                continue;
+            }
             self.yield_to_pointer()?;
             let pixels = batch
                 .iter()
@@ -183,7 +196,7 @@ impl HomeIo for NativeHome<'_, '_> {
                 let input = if touched {
                     "simultaneous Windows contacts"
                 } else {
-                    "window-targeted taps"
+                    "individual taps"
                 };
                 self.progress(format!("Auto Attack / {} {input}", batch.len()));
             }
@@ -405,17 +418,40 @@ impl Session {
                 report(RuntimeEvent::Step(self.step.into()));
             }
             return match inspect_base(io, cfg, state, report)? {
-                Outcome::Matched { progress, .. } => {
+                Outcome::Matched { pair, progress } => {
+                    let Ok(qualified) = attack::AttackSession::qualified(
+                        io.last_frame
+                            .as_ref()
+                            .context("Missing the qualifying opponent capture")?,
+                    ) else {
+                        state.budget.skips = state.skips_before_match;
+                        return Ok(Outcome::Continue);
+                    };
+                    // Loot can already be legible while the rest of the HUD is fading in.
+                    // Keep the search phase active until a later capture confirms both.
+                    io.sleep(0.25);
+                    if !io.alive() || io.sample(None)? != Sample::Panel(Some(pair)) {
+                        state.budget.skips = state.skips_before_match;
+                        return Ok(Outcome::Continue);
+                    }
+                    let revealed = io
+                        .last_frame
+                        .as_ref()
+                        .context("Missing the revealed opponent capture")?;
+                    if !qualified.same_scout(revealed) {
+                        state.budget.skips = state.skips_before_match;
+                        return Ok(Outcome::Continue);
+                    }
+                    let Ok(session) = attack::AttackSession::qualified(revealed) else {
+                        state.budget.skips = state.skips_before_match;
+                        return Ok(Outcome::Continue);
+                    };
+                    self.attack = session;
                     if let Some(reason) = progress {
                         report(RuntimeEvent::Step(format!(
                             "Auto Attack / progress base overrides loot minimum: {reason}"
                         )));
                     }
-                    self.attack = attack::AttackSession::qualified(
-                        io.last_frame
-                            .as_ref()
-                            .context("Missing the qualifying opponent capture")?,
-                    )?;
                     self.phase = Phase::Deployment;
                     Ok(Outcome::Continue)
                 }
@@ -445,7 +481,23 @@ impl Session {
                         attack::deploy_and_return(&mut home, &mut self.attack)?
                     }
                     AttackType::AroundTheBase => {
-                        attack::deploy_around_and_return(&mut home, &mut self.attack)?
+                        if let Err(error) =
+                            attack::deploy_around_and_return(&mut home, &mut self.attack)
+                        {
+                            if !error.is::<attack::UnmappedScout>()
+                                || !self.attack.same_scout(&home.frame()?)
+                            {
+                                return Err(error);
+                            }
+                            state.budget.skips = state.skips_before_match;
+                            state.unmappable = Some(std::mem::take(&mut self.attack));
+                            self.phase = Phase::Scouting;
+                            report(RuntimeEvent::Step(
+                                "Deployment routes unavailable on this scout; looking for the next base"
+                                    .into(),
+                            ));
+                            return Ok(Outcome::Continue);
+                        }
                     }
                 }
                 return Ok(self.returned_home(cfg, state, report));

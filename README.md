@@ -2,13 +2,15 @@
 
 Harvester is a Windows desktop app for Clash of Clans Home Village in Google Play Games on PC. It reads opponent gold and elixir, skips low-loot bases, and pauses on a match. Two dashboard opt-ins also automate attacks and wall upgrades. The release includes its image templates, fonts, OCR model and inference runtime.
 
-**Windows 11 x64** · [Download the full 1.9.0 ZIP](https://github.com/ARTA-MA/Harvester/releases/download/v1.9.0/Harvester-1.9.0-windows-x64.zip) · [Release notes and EXE](https://github.com/ARTA-MA/Harvester/releases/tag/v1.9.0)
+**Windows 11 x64 · Version 1.9.7** · [Published releases](https://github.com/ARTA-MA/Harvester/releases)
 
-[Changes since 1.1.7](CHANGELOG.md#harvester-190) · [Compare source changes](https://github.com/ARTA-MA/Harvester/compare/v1.1.7...v1.9.0)
+[Release notes](CHANGELOG.md#harvester-197)
 
 ![Harvester Home dashboard with loot thresholds and attack controls](media/dashboard.png)
 
-## Upgrade from 1.1.7
+## Upgrade to 1.9.7
+
+Version 1.9.7 updates the scouting and wall upgrades in 1.9.6. If upgrading from 1.9.4, leave its custom event troop image in the old folder.
 
 Close Harvester, extract the full ZIP into a writable folder, and copy your previous `config.json` into it. Copy `statistics.json` to preserve lifetime totals and the `replays` folder to keep saved clips. With a custom config location, the statistics file lives beside that config. The separate EXE needs the model and runtime DLLs from the extracted package.
 
@@ -35,14 +37,18 @@ The release starts with visible mode enabled, two 2,000,000 thresholds and a 200
 
 Ctrl+1 through Ctrl+4 select the tabs. Tab and Shift+Tab move keyboard focus. On a focused threshold bar, the arrow keys adjust one step and Home/End select the endpoints. Enter confirms edits and Escape cancels them.
 
+**Clicking after Alt+Tab.** When the game has focus and the target button is uncovered, Harvester can briefly move the pointer to the button for a Windows left click. It restores the pointer if you have not moved it and the game still has focus. Background clicks are directed to the selected game window.
+
 **Auto Attack.** Enable **Auto Attack** on Home and choose an **Attack type**. Harvester opens matchmaking, checks your loot rule, and verifies deployment on a qualifying opponent. Enable **Attack progress bases (ignore loot minimums)** in Settings to deploy on a verified progress layout even when the loot is below your threshold. Loot-only search continues to use your configured minimum.
 
 - **Single Edge** places recognized troop stacks along one visible deployment boundary. After the battle, Harvester returns to the village and pauses. **Resume** starts another search.
 - **Around the Base** divides troops between the two halves of the perimeter. With 23 troops, 12 go to the upper-right half and 11 to the lower-left. Harvester confirms the upper and lower troop counts separately. It pans when a perimeter corner is clipped and uses the same view when both halves fit. After the troops and Totems, it places heroes, sends the first ability taps, and deploys the siege machine while checking for any remaining hero abilities. The siege card receives at most one selection and one ground placement per battle, including after a pause. Totems land 36% of the way from the troop line to the base center. Visible, uncovered placements can use simultaneous Windows touch contacts. Covered or background placements use window-targeted input. Harvester checks what the game accepted before replaying missing drops. After the battle it returns home and resumes matchmaking.
 
+**Hidden deployment border.** During Around the Base scouting, Harvester looks for the upper-right gold icon when it cannot see a red deployment line. It taps the icon, rechecks the troop count, and looks for the border on fresh frames. If the camera reaches its survey limit with missing sides or unusable routes, Harvester checks the opponent, visible Next button and troop count again. A verified, unstarted opponent can be skipped even when only part of the border appeared. This uses the normal skip budget.
+
 **Attack speed.** Open **Settings → Attack speed (click delay)**. Enter 0 for the existing fast deployment, or 1–5,000 ms to space individual selections and placements. For example, 250 ms gives four clicks per second at most. Both attack types use the setting. Hero abilities use a held click. Harvester verifies the card state and retries a still-ready ability up to twice. Activity records any ability that remains unconfirmed.
 
-**Auto Wall Upgrades.** Set **Wall trigger (% full)** on Home. The default is 90%. When either storage reaches the threshold, Harvester opens **Buildings & Heroes**. It reads the price beside the gold coin or purple elixir drop on each Wall row. If both upgrade buttons are affordable, it uses the currency with the larger balance. It checks the currency and price on the confirmation screen and verifies the debit before counting the upgrade. The session continues until neither resource can pay for an eligible wall. Harvester closes a recognized gem request and tries the other affordable currency. When both options need a busy builder, it leaves the wall round. With both automations enabled, it checks walls before the first attack from Home Village and after each return.
+**Auto Wall Upgrades.** Set **Wall trigger (% full)** on Home. The default is 90%. When either storage reaches the threshold, Harvester opens **Buildings & Heroes**. Once a spending round starts, both currencies can be used even after their fill drops below the trigger. If both upgrade buttons are affordable, Harvester uses the currency with the larger balance. It checks the currency and price on the confirmation screen and verifies the debit before counting the upgrade. Use the Gold filter and sort the Build list by lowest cost. Once neither balance covers the first visible wall, Harvester checks that wall for the shortage prompt, dismisses it and closes any underlying confirmation. It also dismisses busy-builder gem offers and tries other eligible walls. The game can leave a balance smaller than the price of an available wall. With both automations enabled, Harvester checks walls before the first attack from Home Village and after each return.
 
 ## Gameplay error replays
 
@@ -62,9 +68,9 @@ For example, 465,656 gold under **You got** plus a 288,000 gold league bonus add
 
 ## Scouting and window behavior
 
-**Reading loot.** Harvester captures the game window, normalizes the frame to 1080 pixels high, and locates the coin and elixir-drop icons. OCR begins on the first frame with both icons. The bundled PP-OCRv3 model reads raw, thresholded, color-filtered and narrow digit crops. Three agreeing gold/elixir pairs trigger the decision. While the clouds cover the icons, capture polling is bounded to about 60 Hz. There is no fixed cloud-settle delay or four-second minimum between skips.
+**Reading loot.** Harvester captures the game window, normalizes the frame to 1080 pixels high, and locates the coin and elixir-drop icons. Harvester starts accepting readings after the loot panel and Next button have been visible together for 250 ms. A disappearing control restarts that check. The bundled PP-OCRv3 model reads raw, thresholded, color-filtered and narrow digit crops. Three agreeing gold/elixir pairs trigger the decision. While the clouds cover the icons, capture polling is bounded to about 60 Hz. The loot detection timeout still applies during the reveal.
 
-**Click delivery and Alt+Tab.** Harvester captures the selected window and sends Next directly to its input surface. On a readable opponent it targets the visible Next label, so a shifted button can still be reached. If the label cannot be located on a readable opponent, the search pauses. A skip counts after the loot panel disappears or three reads confirm changed values. While you click inside the game, Harvester waits for release. If the same opponent is still on screen after an unconfirmed Next, it rechecks the input surface and retries. A persistent failure appears in Activity.
+**Click delivery and Alt+Tab.** Harvester captures the selected window and sends Next directly to its input surface. On a readable opponent it targets the visible Next label, so a shifted button can still be reached. Before each press Harvester checks the visible Next button and loot pair on a fresh capture. If either changes, it rescans. After a press it accepts a cloud transition, or three matching readings from a different verified opponent. While you click inside the game, Harvester waits for release. If the same opponent is still on screen after an unconfirmed Next, it rechecks the input surface and retries. A persistent failure appears in Activity.
 
 **Other stops.** In Settings, the loot detection timeout controls how long Harvester waits for readable gold and elixir. It defaults to 20 seconds. A match, a closed window or the configured skip budget can also pause the search. The progress-base detector recognizes repeating collector layouts and densely packed wall grids and verifies the same opponent across three captures before overriding the loot rule.
 
@@ -72,10 +78,10 @@ For example, 465,656 gold under **You got** plus a 288,000 gold league bonus add
 
 ## Known issues under live verification
 
-| Report | What to capture if it happens in 1.9.0 |
+| Report | What to capture if it happens in 1.9.7 |
 | --- | --- |
 | [Wall upgrades end with affordable walls remaining (#2)](https://github.com/ARTA-MA/Harvester/issues/2) | One successful upgrade with a free builder, the next wall price, both balances and the final Activity entry. |
-| [Next stays on the same opponent (#1)](https://github.com/ARTA-MA/Harvester/issues/1) | The first successful skip, the next opponent, window focus and the Activity entry after the retry. Ordinary Alt+Tab and in-game clicks have been confirmed by the reporter. |
+| [Next stays on the same opponent (#1)](https://github.com/ARTA-MA/Harvester/issues/1) | The first successful skip, the next opponent, window focus and the Activity entry after the retry. Include the moment the game gains focus. |
 | [An ordinary layout triggers the progress-base override (#3)](https://github.com/ARTA-MA/Harvester/issues/3) | The scouting screen, configured loot rule and the Activity entry recording the override. |
 
 ## Settings, runtime and CLI
@@ -116,7 +122,7 @@ The default Cargo build writes `target/release/harvester.exe`. For a standalone 
 ```powershell
 .\scripts\verify-core.ps1 -Gpu
 .\scripts\package-release.ps1
-.\scripts\verify-package.ps1 -Package .\dist\Harvester-1.9.0-windows-x64.zip -Gpu
+.\scripts\verify-package.ps1 -Package .\dist\Harvester-1.9.7-windows-x64.zip -Gpu
 ```
 
 Omit `-Gpu` on a CPU-only machine. Pass the core run's `result.json` to the packager via `-CoreReport` to bind the package to that tested executable and source. The packager writes an extracted folder, deterministic ZIP and SHA-256 sidecar under `dist`. Verification checks the extracted files, embedded fonts, command-line entry points and dashboard. It compares the packaged OCR readings directly with the reference labels and records GPU provider events when requested. Machine-local evidence goes in the ignored `verification` directory.
