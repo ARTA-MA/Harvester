@@ -2,15 +2,15 @@
 
 Harvester is a Windows desktop app for Clash of Clans Home Village in Google Play Games on PC. It reads opponent gold and elixir, skips low-loot bases, and pauses on a match. Two dashboard opt-ins also automate attacks and wall upgrades. The release includes its image templates, fonts, OCR model and inference runtime.
 
-**Windows 11 x64 · Version 1.9.7** · [Published releases](https://github.com/ARTA-MA/Harvester/releases)
+**Windows 11 x64 · Version 1.9.5** · [Published releases](https://github.com/ARTA-MA/Harvester/releases)
 
-[Release notes](CHANGELOG.md#harvester-197)
+[Release notes](CHANGELOG.md#harvester-195)
 
 ![Harvester Home dashboard with loot thresholds and attack controls](media/dashboard.png)
 
-## Upgrade to 1.9.7
+## Upgrade to 1.9.5
 
-Version 1.9.7 updates the scouting and wall upgrades in 1.9.6. If upgrading from 1.9.4, leave its custom event troop image in the old folder.
+Download the Windows x64 ZIP from the [1.9.5 release](https://github.com/ARTA-MA/Harvester/releases/tag/v1.9.5).
 
 Close Harvester, extract the full ZIP into a writable folder, and copy your previous `config.json` into it. Copy `statistics.json` to preserve lifetime totals and the `replays` folder to keep saved clips. With a custom config location, the statistics file lives beside that config. The separate EXE needs the model and runtime DLLs from the extracted package.
 
@@ -78,7 +78,7 @@ For example, 465,656 gold under **You got** plus a 288,000 gold league bonus add
 
 ## Known issues under live verification
 
-| Report | What to capture if it happens in 1.9.7 |
+| Report | What to capture if it happens in 1.9.5 |
 | --- | --- |
 | [Wall upgrades end with affordable walls remaining (#2)](https://github.com/ARTA-MA/Harvester/issues/2) | One successful upgrade with a free builder, the next wall price, both balances and the final Activity entry. |
 | [Next stays on the same opponent (#1)](https://github.com/ARTA-MA/Harvester/issues/1) | The first successful skip, the next opponent, window focus and the Activity entry after the retry. Include the moment the game gains focus. |
@@ -122,7 +122,7 @@ The default Cargo build writes `target/release/harvester.exe`. For a standalone 
 ```powershell
 .\scripts\verify-core.ps1 -Gpu
 .\scripts\package-release.ps1
-.\scripts\verify-package.ps1 -Package .\dist\Harvester-1.9.7-windows-x64.zip -Gpu
+.\scripts\verify-package.ps1 -Package .\dist\Harvester-1.9.5-windows-x64.zip -Gpu
 ```
 
 Omit `-Gpu` on a CPU-only machine. Pass the core run's `result.json` to the packager via `-CoreReport` to bind the package to that tested executable and source. The packager writes an extracted folder, deterministic ZIP and SHA-256 sidecar under `dist`. Verification checks the extracted files, embedded fonts, command-line entry points and dashboard. It compares the packaged OCR readings directly with the reference labels and records GPU provider events when requested. Machine-local evidence goes in the ignored `verification` directory.

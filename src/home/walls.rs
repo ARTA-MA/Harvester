@@ -237,19 +237,22 @@ fn settle(io: &mut impl HomeIo, round: &mut Round) -> Result<()> {
         .ok_or_else(|| anyhow!("missing pending wall purchase"))?;
     if !p.confirmed {
         io.step("Walls / verify Wall confirmation, currency and price");
-        let mut confirmation = None;
+        let mut confirmation = Err(anyhow!(
+            "hammer tap did not produce the Wall upgrade dialog"
+        ));
         for _ in 0..10 {
             let f = frame_after(io, 160)?;
             if dismiss_refusal(io, round, &f)? {
                 return Ok(());
             }
             if screen::dialog(&f) {
-                confirmation = Some(screen::confirm(io, &f, p.resource, p.price)?);
-                break;
+                confirmation = screen::confirm(io, &f, p.resource, p.price);
+                if confirmation.is_ok() {
+                    break;
+                }
             }
         }
-        let at = confirmation
-            .ok_or_else(|| anyhow!("hammer tap did not produce the Wall upgrade dialog"))?;
+        let at = confirmation?;
         io.step("Walls / confirm gold or elixir upgrade");
         // Record the intent before delivery. An interrupted or partially
         // delivered click must never cause a second Confirm on resume.
@@ -398,7 +401,7 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
             balances == before,
             "storage changed while selecting the Wall"
         );
-        let offers = screen::offers(io, &detail, before, cost)?;
+        let offers = screen::offers(&detail)?;
         ensure!(
             !offers.is_empty(),
             "wall upgrade hammers show no recognized gold or elixir price"

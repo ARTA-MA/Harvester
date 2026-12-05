@@ -25,7 +25,6 @@ struct Replay {
     refused_once: Option<Resource>,
     pause_confirm: bool,
     reject_scroll: bool,
-    unreadable_hammer: bool,
     wallet: [i64; 2],
     selected: Resource,
     purchases: Vec<Resource>,
@@ -74,7 +73,6 @@ impl Replay {
             refused_once: None,
             pause_confirm: false,
             reject_scroll: false,
-            unreadable_hammer: false,
             wallet: [28_037_917, 30_048_411],
             selected: Resource::Elixir,
             purchases: Vec::new(),
@@ -186,10 +184,9 @@ impl HomeIo for Replay {
     }
     fn number(&mut self, crop: &Frame) -> Result<Option<i64>> {
         let v = self.ocr.read_verified_number(crop)?;
-        // Only the simulated wallet changes. Row and hammer prices and the
+        // Only the simulated wallet changes. Row prices and the
         // confirmation text still go through OCR on the captured pixels.
         Ok(match v {
-            Some(8_000_000) if self.unreadable_hammer && self.screen == Detail => None,
             Some(28_037_917) => Some(self.wallet[0]),
             Some(30_048_411) => Some(self.wallet[1]),
             other => other,
@@ -241,14 +238,14 @@ fn both_affordable_wallets_use_the_larger_balance_until_neither_can_pay() -> Res
 }
 
 #[test]
-fn unreadable_hammer_price_uses_verified_confirmation_and_finishes() -> Result<()> {
+fn opening_a_hammer_requires_full_confirmation_before_spending() -> Result<()> {
     if !shortage_fixtures_available() {
         return Ok(());
     }
     let mut io = Replay::new()?;
     io.screen = WallRow;
     io.wallet = [9_000_000, 10_000_000];
-    io.unreadable_hammer = true;
+
     let mut round = Round {
         draining: true,
         ..Default::default()

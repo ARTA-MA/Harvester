@@ -1,6 +1,6 @@
 [package]
 name = "harvester"
-version = "1.9.7"
+version = "1.9.5"
 edition = "2024"
 rust-version = "1.92"
 description = "Home Village search, attacks and wall upgrades for Clash of Clans on Windows"

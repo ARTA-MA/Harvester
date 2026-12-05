@@ -510,12 +510,7 @@ fn currency(f: &Frame, x: f64, y: f64, rx: f64, ry: f64) -> Option<Resource> {
     }
 }
 
-pub(super) fn offers(
-    io: &mut impl HomeIo,
-    f: &Frame,
-    balances: [i64; 2],
-    cost: i64,
-) -> Result<Vec<(Resource, Point)>> {
+pub(super) fn offers(f: &Frame) -> Result<Vec<(Resource, Point)>> {
     ensure!(selected(f), "single Wall level heading is missing");
     let mut region = [0.05, 0.72, 0.9, 1.];
     let mut options = Vec::new();
@@ -544,28 +539,8 @@ pub(super) fn offers(
         let [x, y] = h.center;
         let [w, height] = h.size;
         if let Some(r) = currency(f, x + w * 0.63, y - height * 0.70, w * 0.055, height * 0.07) {
-            // Red cost numerals indicate an unavailable resource. The balance
-            // read independently determines affordability for the row's cost.
-            if r.balance(balances) >= cost {
-                let price = f.crop(bounds(
-                    f,
-                    [
-                        x - w * 0.72,
-                        y - height * 0.91,
-                        x + w * 0.49,
-                        y - height * 0.49,
-                    ],
-                ))?;
-                // This hammer opens the confirmation dialog. Its larger price and
-                // currency must still match before the app can confirm a purchase.
-                if let Some(n) = try_read_digits(io, &price)? {
-                    ensure!(
-                        n == cost,
-                        "{} hammer price {n} differs from the Wall list price {cost}",
-                        r.name()
-                    );
-                }
-            }
+            // The action bar animates and may show only the trailing price digits.
+            // This tile opens a dialog; confirm() verifies the full price and currency.
             options.push((r, h.center));
         }
     }
