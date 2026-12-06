@@ -510,14 +510,35 @@ fn currency(f: &Frame, x: f64, y: f64, rx: f64, ry: f64) -> Option<Resource> {
     }
 }
 
+// A few pixels of template alignment or HUD scaling can put the nominal
+// sample on the shaded rim. Look for an agreed color inside the same badge.
+fn hammer_currency(f: &Frame, h: Hit) -> Option<Resource> {
+    let [x, y] = h.center;
+    let [w, height] = h.size;
+    let mut votes = [0; 2];
+    for dx in [0.60, 0.64, 0.68] {
+        for dy in [0.70, 0.75, 0.80] {
+            if let Some(r) = currency(f, x + dx * w, y - dy * height, w * 0.045, height * 0.05) {
+                votes[r as usize] += 1;
+            }
+        }
+    }
+    match votes {
+        [gold, 0] if gold >= 2 => Some(Resource::Gold),
+        [0, elixir] if elixir >= 2 => Some(Resource::Elixir),
+        _ => None,
+    }
+}
+
 pub(super) fn offers(f: &Frame) -> Result<Vec<(Resource, Point)>> {
     ensure!(selected(f), "single Wall level heading is missing");
     let mut region = [0.05, 0.72, 0.9, 1.];
     let mut options = Vec::new();
     // Search either side of the best-matching hammer. The two tiles may
     // have identical artwork and their order changes with screen layout.
-    let first = find(f, asset!("hammer"), region)
-        .ok_or_else(|| anyhow!("no wall upgrade hammer is visible"))?;
+    let Some(first) = find(f, asset!("hammer"), region) else {
+        return Ok(options);
+    };
     let mut hits = Vec::new();
     let cut = first.center[0];
     let half = first.size[0] * 0.55;
@@ -536,9 +557,7 @@ pub(super) fn offers(f: &Frame) -> Result<Vec<(Resource, Point)>> {
     }
     hits.push(first);
     for h in hits {
-        let [x, y] = h.center;
-        let [w, height] = h.size;
-        if let Some(r) = currency(f, x + w * 0.63, y - height * 0.70, w * 0.055, height * 0.07) {
+        if let Some(r) = hammer_currency(f, h) {
             // The action bar animates and may show only the trailing price digits.
             // This tile opens a dialog; confirm() verifies the full price and currency.
             options.push((r, h.center));

@@ -358,11 +358,17 @@ fn page(io: &mut impl HomeIo, f: &Frame, down: bool) -> Result<Option<Frame>> {
     }
 }
 
-fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Result<bool> {
+enum PageSelection {
+    NoEligibleRow,
+    Attempted,
+    MissingHammer,
+}
+
+fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Result<PageSelection> {
     let list = List::locate(frame)?;
     let rows = list.rows(frame);
     if rows.is_empty() {
-        return Ok(false);
+        return Ok(PageSelection::NoEligibleRow);
     }
     io.step("Walls / read eligible Wall rows and storage");
     let balances = screen::balances(io, frame)?;
@@ -401,16 +407,22 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
             balances == before,
             "storage changed while selecting the Wall"
         );
-        let offers = screen::offers(&detail)?;
-        ensure!(
-            !offers.is_empty(),
-            "wall upgrade hammers show no recognized gold or elixir price"
-        );
-        let best = offers
-            .into_iter()
-            .filter(|(r, _)| round.can_try(*r, before, cost))
-            .max_by_key(|(r, _)| r.balance(before));
-        if let Some((resource, point)) = best {
+        let mut view = detail;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                view = frame_after(io, 150)?;
+                ensure!(
+                    screen::selected(&view) && screen::balances(io, &view)? == before,
+                    "Wall selection or wallet changed while checking upgrade buttons"
+                );
+            }
+            let best = screen::offers(&view)?
+                .into_iter()
+                .filter(|(r, _)| round.can_try(*r, before, cost))
+                .max_by_key(|(r, _)| r.balance(before));
+            let Some((resource, point)) = best else {
+                continue;
+            };
             io.step(if round.probing_shortage {
                 "Walls / check for the resource gem offer"
             } else {
@@ -425,10 +437,11 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
             });
             io.tap(point)?;
             settle(io, round)?;
-            return Ok(true);
+            return Ok(PageSelection::Attempted);
         }
+        return Ok(PageSelection::MissingHammer);
     }
-    Ok(false)
+    Ok(PageSelection::NoEligibleRow)
 }
 
 fn triggered(io: &mut impl HomeIo, mut frame: Frame, threshold: u8) -> Result<bool> {
@@ -506,9 +519,18 @@ pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()>
         for _ in 0..128 {
             io.step("Walls / find eligible Wall entries");
             saw_start |= List::locate(&f)?.section(&f);
-            if select_on_page(io, &f, round)? {
-                attempted = true;
-                break;
+            match select_on_page(io, &f, round)? {
+                PageSelection::Attempted => {
+                    attempted = true;
+                    break;
+                }
+                PageSelection::MissingHammer => {
+                    return_to_village(io)?;
+                    round.draining = false;
+                    io.step("Walls / eligible currency button unreadable; wall round deferred");
+                    return Ok(());
+                }
+                PageSelection::NoEligibleRow => {}
             }
             // The final wall group can disappear after its last upgrade.
             // End the round here if the last verified price exhausted both wallets.
