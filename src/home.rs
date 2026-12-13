@@ -6,17 +6,43 @@ pub(crate) mod attack;
 mod vision;
 pub(crate) mod walls;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DropMode {
+    #[default]
+    Batch,
+    Individual,
+    Held,
+}
+
+impl DropMode {
+    /// Some receivers accept only the primary touch or sample mouse buttons once per frame.
+    fn reconcile(&mut self, sent: usize, accepted: usize) {
+        if accepted < sent {
+            *self = if *self == Self::Batch && accepted > 0 {
+                Self::Individual
+            } else {
+                Self::Held
+            };
+        }
+    }
+}
+
 /// Points are fractions of the full captured window, including any window frame.
 pub(crate) trait HomeIo {
     fn frame(&mut self) -> Result<Frame>;
     fn tap(&mut self, point: [f64; 2]) -> Result<()>;
+    /// Returns whether the matchmaking button received a foreground touch attempt.
+    fn tap_match_button(&mut self, point: [f64; 2], _try_touch: bool) -> Result<bool> {
+        self.tap(point)?;
+        Ok(false)
+    }
     fn tap_ability(&mut self, point: [f64; 2]) -> Result<()> {
         self.tap(point)
     }
     fn deployment_batch(&self, requested: usize) -> usize {
         requested
     }
-    fn drops(&mut self, points: &[[f64; 2]]) -> Result<()> {
+    fn drops(&mut self, points: &[[f64; 2]], _mode: DropMode) -> Result<()> {
         self.sequential_drops(points)
     }
     fn sequential_drops(&mut self, points: &[[f64; 2]]) -> Result<()> {

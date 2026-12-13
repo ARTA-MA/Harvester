@@ -110,6 +110,82 @@ fn try_read_digits(io: &mut impl HomeIo, crop: &Frame) -> Result<Option<i64>> {
         .filter(|n| (0..=2_000_000_000).contains(n)))
 }
 
+// HUD storage digits are white with a dark outline over a translucent bar.
+fn outlined_ink(crop: &Frame, floor: u8, chroma: u8, outline_max: u8, radius: usize) -> Vec<bool> {
+    let (w, h) = (crop.width, crop.height);
+    let mut dark = vec![false; w * h];
+    for (i, &[b, g, r]) in crop.bgr.as_chunks::<3>().0.iter().enumerate() {
+        let luma = (u16::from(b) + 2 * u16::from(g) + u16::from(r)) / 4;
+        dark[i] = luma <= u16::from(outline_max);
+    }
+    let mut white = vec![false; w * h];
+    let mut near_outline = vec![false; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius).min(h - 1);
+        for x in 0..w {
+            let idx = y * w + x;
+            let p = idx * 3;
+            let (b, g, r) = (crop.bgr[p], crop.bgr[p + 1], crop.bgr[p + 2]);
+            let low = b.min(g).min(r);
+            if low <= floor || b.max(g).max(r) - low >= chroma {
+                continue;
+            }
+            white[idx] = true;
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius).min(w - 1);
+            'search: for yy in y0..=y1 {
+                let row = yy * w;
+                for xx in x0..=x1 {
+                    if dark[row + xx] {
+                        near_outline[idx] = true;
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    // Trace the whole white stroke before measuring its outline. A gold-bar
+    // highlight can break the visible outline of a '1' or '2' midway down.
+    // Its top and bottom still identify the digit and distinguish it from a glint.
+    let min_height = (h * 42 / 100).max(5);
+    let mut filtered = vec![false; w * h];
+    let mut stack = Vec::new();
+    let mut members = Vec::new();
+    for start in 0..w * h {
+        if !white[start] {
+            continue;
+        }
+        white[start] = false;
+        stack.push(start);
+        members.clear();
+        let (mut outline_top, mut outline_bottom) = (h, 0);
+        while let Some(i) = stack.pop() {
+            members.push(i);
+            let (x, y) = (i % w, i / w);
+            if near_outline[i] {
+                outline_top = outline_top.min(y);
+                outline_bottom = outline_bottom.max(y);
+            }
+            for yy in y.saturating_sub(3)..=(y + 3).min(h - 1) {
+                for xx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let j = yy * w + xx;
+                    if white[j] {
+                        white[j] = false;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        if outline_bottom + 1 >= outline_top + min_height {
+            for &i in &members {
+                filtered[i] = true;
+            }
+        }
+    }
+    filtered
+}
+
 pub(super) fn balance(io: &mut impl HomeIo, f: &Frame, resource: Resource) -> Result<i64> {
     let png = match resource {
         Resource::Gold => asset!("hud-gold").as_slice(),
@@ -129,11 +205,20 @@ pub(super) fn balance(io: &mut impl HomeIo, f: &Frame, resource: Resource) -> Re
         ],
     ))?;
     // The wallet is right-aligned on a translucent bar. Background scenery
-    // can add white pixels far to the left of the actual number.
+    // can add white pixels far to the left of or between the actual digits.
+    let radius = ((crop.height + 8) / 10).clamp(2, 5);
+    let outlined = outlined_ink(&crop, 213, 38, 85, radius);
     let mut ink = vec![false; crop.width];
-    for row in crop.bgr.chunks_exact(crop.width * 3) {
-        for (x, &[b, g, r]) in row.as_chunks::<3>().0.iter().enumerate() {
-            ink[x] |= r.min(g).min(b) > 213 && r.max(g).max(b) - r.min(g).min(b) < 38;
+    for y in 0..crop.height {
+        for x in 0..crop.width {
+            ink[x] |= outlined[y * crop.width + x];
+        }
+    }
+    if !ink.iter().any(|&on| on) {
+        for row in crop.bgr.chunks_exact(crop.width * 3) {
+            for (x, &[b, g, r]) in row.as_chunks::<3>().0.iter().enumerate() {
+                ink[x] |= r.min(g).min(b) > 213 && r.max(g).max(b) - r.min(g).min(b) < 38;
+            }
         }
     }
     let mut left = ink
@@ -155,6 +240,54 @@ pub(super) fn balance(io: &mut impl HomeIo, f: &Frame, resource: Resource) -> Re
         crop.width as i32,
         crop.height as i32,
     ])?;
+    // Erase stray translucent scenery/reflections while preserving the original
+    // antialiased RGB pixels and dark outlines around every valid digit component.
+    let digit_mask = outlined_ink(&digits, 197, 45, 90, radius);
+    if digit_mask.iter().any(|&on| on) {
+        let mut cleaned = Frame::solid(digits.width, digits.height, [0; 3]);
+        let pad = 2usize;
+        for y in 0..digits.height {
+            let y0 = y.saturating_sub(pad);
+            let y1 = (y + pad).min(digits.height - 1);
+            for x in 0..digits.width {
+                let x0 = x.saturating_sub(pad);
+                let x1 = (x + pad).min(digits.width - 1);
+                let mut near_digit = false;
+                'keep: for yy in y0..=y1 {
+                    let row = yy * digits.width;
+                    for xx in x0..=x1 {
+                        if digit_mask[row + xx] {
+                            near_digit = true;
+                            break 'keep;
+                        }
+                    }
+                }
+                if near_digit {
+                    let i = (y * digits.width + x) * 3;
+                    cleaned.bgr[i..i + 3].copy_from_slice(&digits.bgr[i..i + 3]);
+                }
+            }
+        }
+        if let Some(value) = try_read_digits(io, &cleaned)? {
+            return Ok(value);
+        }
+        let render_mask = |mask: &[bool]| {
+            let mut out = Frame::solid(digits.width + 8, digits.height + 8, [0; 3]);
+            for (i, &on) in mask.iter().enumerate() {
+                if on {
+                    let j = ((i / digits.width + 4) * out.width + i % digits.width + 4) * 3;
+                    out.bgr[j..j + 3].fill(255);
+                }
+            }
+            out
+        };
+        let out_a = io.number(&render_mask(&digit_mask))?;
+        let out_b = io.number(&render_mask(&outlined_ink(&digits, 220, 32, 80, radius)))?;
+        if let Some(value) = out_a.filter(|n| Some(*n) == out_b && (0..=2_000_000_000).contains(n))
+        {
+            return Ok(value);
+        }
+    }
     if let Some(value) = try_read_digits(io, &digits)? {
         return Ok(value);
     }

@@ -191,36 +191,60 @@ pub fn loot_boxes(frame: &Frame) -> Option<[Box4; 2]> {
         return None;
     }
     let coins = candidates(&gold);
-    // A piece of scenery can be larger than the elixir icon. Rank only drops
-    // with a coin aligned in the resource row above them.
-    let pair = drops.iter().find_map(|drop| {
-        let height = drop.height as f64;
-        let coin = coins.iter().find(|coin| {
-            let spacing = drop.y as f64 - coin.y as f64;
-            coin.x.abs_diff(drop.x) as f64 <= 0.6 * height
-                && (0.4 * height..=2.5 * height).contains(&spacing)
-        })?;
-        Some([coin, drop])
-    })?;
-    Some(pair.map(|c| {
-        let x = (c.x + c.width + 2) as i32;
-        [
-            x,
-            c.y as i32 - 4,
-            x + (c.height as f64 * 4.4) as i32,
-            (c.y + c.height) as i32 + 4,
-        ]
-    }))
+    // A piece of scenery (or an animated yellow+purple scenery pair below the HUD)
+    // can be larger than the elixir icon. Score every aligned (coin, drop) pair and
+    // prefer the tightly column-aligned pair in the Available Loot HUD band.
+    let pair = drops
+        .iter()
+        .flat_map(|drop| {
+            let height = drop.height as f64;
+            coins.iter().filter_map(move |coin| {
+                let spacing = drop.y as f64 - coin.y as f64;
+                let dx = coin.x.abs_diff(drop.x) as f64;
+                if dx <= 0.6 * height && (0.4 * height..=2.5 * height).contains(&spacing) {
+                    let in_hud = (coin.x as f64) <= frame.width as f64 * 0.06
+                        && (frame.height as f64 * 0.06..=frame.height as f64 * 0.16)
+                            .contains(&(coin.y as f64));
+                    let tight_align = dx <= 0.25 * height;
+                    let score = (
+                        in_hud,
+                        tight_align,
+                        coin.area + drop.area,
+                        std::cmp::Reverse(coin.y),
+                        std::cmp::Reverse(coin.x),
+                    );
+                    Some((score, [coin, drop]))
+                } else {
+                    None
+                }
+            })
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, pair)| pair)?;
+    let boxes = pair.map(|c| {
+        let x = ((c.x + c.width + 2) as i32).min(frame.width as i32);
+        let y0 = c.y.saturating_sub(4) as i32;
+        let x1 = (x + (c.height as f64 * 4.4) as i32).min(frame.width as i32);
+        let y1 = (c.y + c.height + 4).min(frame.height) as i32;
+        [x, y0, x1, y1]
+    });
+    if boxes.iter().any(|b| b[2] <= b[0] || b[3] <= b[1]) {
+        return None;
+    }
+    Some(boxes)
 }
 pub fn loot_crops(frame: &Frame) -> Result<Option<([Frame; 2], [Frame; 2])>> {
     let Some(b) = loot_boxes(frame) else {
         return Ok(None);
     };
-    let wide = [frame.crop(b[0])?, frame.crop(b[1])?];
     let narrow_boxes = b.map(|mut b| {
-        b[2] = b[0] + ((b[2] - b[0]) as f64 * 3.6 / 4.4) as i32;
+        b[2] = (b[0] + ((b[2] - b[0]) as f64 * 3.6 / 4.4) as i32).min(frame.width as i32);
         b
     });
+    if narrow_boxes.iter().any(|b| b[2] <= b[0] || b[3] <= b[1]) {
+        return Ok(None);
+    }
+    let wide = [frame.crop(b[0])?, frame.crop(b[1])?];
     Ok(Some((
         wide,
         [frame.crop(narrow_boxes[0])?, frame.crop(narrow_boxes[1])?],
@@ -784,6 +808,39 @@ mod tests {
             frame.bgr[(y * frame.width + 36) * 3..(y * frame.width + 80) * 3].fill(0);
         }
         assert!(loot_boxes(&frame).is_none());
+    }
+    #[test]
+    fn prefers_hud_loot_pair_over_larger_scenery_pair_below() {
+        let mut frame = Frame::solid(1920, 1080, [0; 3]);
+        // Real HUD gold+elixir icons at (40, 113) and (41, 162)
+        for y in 113..149 {
+            for x in 40..74 {
+                let i = (y * frame.width + x) * 3;
+                frame.bgr[i..i + 3].copy_from_slice(&[30, 210, 250]);
+            }
+        }
+        for y in 162..196 {
+            for x in 41..73 {
+                let i = (y * frame.width + x) * 3;
+                frame.bgr[i..i + 3].copy_from_slice(&[230, 40, 230]);
+            }
+        }
+        // Larger distracting yellow+purple scenery pair lower down at y=200..290
+        for y in 200..236 {
+            for x in 75..111 {
+                let i = (y * frame.width + x) * 3;
+                frame.bgr[i..i + 3].copy_from_slice(&[30, 210, 250]);
+            }
+        }
+        for y in 250..290 {
+            for x in 62..104 {
+                let i = (y * frame.width + x) * 3;
+                frame.bgr[i..i + 3].copy_from_slice(&[230, 40, 230]);
+            }
+        }
+        let boxes = loot_boxes(&frame).unwrap();
+        assert_eq!(boxes[0][1], 109);
+        assert_eq!(boxes[1][1], 158);
     }
     #[test]
     fn tensor_padding() {

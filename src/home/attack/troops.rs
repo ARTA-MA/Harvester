@@ -402,7 +402,8 @@ pub(super) fn deploy_wave(
     mut route: impl FnMut(&AttackSession, &Frame) -> Result<Vec<Point>>,
 ) -> Result<Option<Frame>> {
     let mut remaining = card.count;
-    let mut retried = false;
+    let mut next_site = 0;
+    let mut missed_sites = 0;
     while remaining > goal {
         ensure!(
             battle_hud(&frame),
@@ -412,11 +413,9 @@ pub(super) fn deploy_wave(
         session.verify_opponent(&frame)?;
         let points = route(session, &frame)?;
         ensure!(!points.is_empty(), "No verified troop placement points");
-        let deployed = card.count - remaining;
         let batch = io.deployment_batch(remaining - goal);
-        let start = Instant::now();
         let drops: Vec<_> = (0..batch)
-            .map(|j| points[(deployed + j) % points.len()])
+            .map(|j| points[(next_site + j) % points.len()])
             .collect();
         session.pending = Some(Placement {
             card,
@@ -424,12 +423,9 @@ pub(super) fn deploy_wave(
             sent: batch,
         });
         session.deployment_started.get_or_insert_with(Instant::now);
-        if session.separate_contacts {
-            io.sequential_drops(&drops)?;
-        } else {
-            io.drops(&drops)?;
-        }
-        let queued = start.elapsed();
+        let start = Instant::now();
+        io.drops(&drops, session.drop_mode)?;
+        let dispatch_time = start.elapsed();
         let Some((after, next)) = burst_balance(io, session, remaining, goal, batch, |io, f| {
             observed_count(io, f, &card)
         })?
@@ -438,21 +434,26 @@ pub(super) fn deploy_wave(
             session.pending = None;
             return Ok(None);
         };
-        ensure!(
-            after < remaining || !retried,
-            "{} stack stayed at {remaining} after retrying the burst",
-            card.identity
-        );
-        retried = after == remaining;
-        // A receiver that promotes only the primary contact needs separate
-        // presses for the unspent balance, without an OCR round trip per unit.
-        session.separate_contacts |= after > remaining - batch;
+        if after == remaining {
+            ensure!(
+                missed_sites < points.len(),
+                "{} stack stayed at {remaining} across all {} placement sites",
+                card.identity,
+                points.len()
+            );
+            missed_sites += batch;
+            next_site += batch;
+        } else {
+            next_site += remaining - after;
+            missed_sites = 0;
+        }
+        session.drop_mode.reconcile(batch, remaining - after);
         session.accepted |= after < remaining;
         session.pending = None;
         io.progress(format!(
-            "{wave} {} stack {remaining} to {after} ({batch} taps queued in {:.1} ms)",
+            "{wave} {} stack {remaining} to {after} ({batch} taps submitted in {:.1} ms)",
             card.identity,
-            queued.as_secs_f64() * 1000.
+            dispatch_time.as_secs_f64() * 1000.
         ));
         remaining = after;
         frame = next;

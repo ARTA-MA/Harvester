@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     config::{AttackType, Config},
-    home::{HomeIo, attack, walls},
+    home::{DropMode, HomeIo, attack, walls},
     imaging::Frame,
     platform::{self, GameWindow, WindowGesture},
 };
@@ -30,8 +30,21 @@ struct NativeHome<'a, 'b> {
     report: &'a mut dyn FnMut(RuntimeEvent),
     step: &'a mut &'static str,
     size: Option<[usize; 2]>,
-    last_press: Option<Instant>,
-    attack_delay: Duration,
+    pacing: &'a mut AttackPacing,
+}
+
+#[derive(Default)]
+struct AttackPacing {
+    interval: Duration,
+    last_start: Option<Instant>,
+}
+
+impl AttackPacing {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.last_start.map_or(Duration::ZERO, |start| {
+            self.interval.saturating_sub(now.duration_since(start))
+        })
+    }
 }
 
 impl NativeHome<'_, '_> {
@@ -57,32 +70,36 @@ impl NativeHome<'_, '_> {
         ])
     }
 
-    fn next_contact(&self) -> Result<()> {
-        // Preserve the selection-to-placement interval even across input batches.
-        while self
-            .last_press
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(14))
-        {
-            self.active()?;
-            if unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() } < 0 {
-                thread::yield_now();
-            }
-        }
-        Ok(())
-    }
-
     fn prepare_tap(&mut self, point: [f64; 2]) -> Result<bool> {
-        if !self.attack_delay.is_zero()
-            && let Some(last) = self.last_press
-        {
-            self.wait(self.attack_delay.saturating_sub(last.elapsed()))?;
+        if !self.pacing.interval.is_zero() && self.pacing.last_start.is_some() {
+            self.wait(self.pacing.remaining(Instant::now()))?;
             // Battle results can appear while a paced sequence is waiting.
             if !attack::deployment_tap_visible(&self.frame()?, point) {
                 return Ok(false);
             }
         }
         self.yield_to_pointer()?;
+        self.pacing.last_start = Some(Instant::now());
         Ok(true)
+    }
+
+    fn mouse_tap(&mut self, point: [f64; 2], quick: bool) -> Result<()> {
+        if !self.prepare_tap(point)? {
+            return Ok(());
+        }
+        let at = self.point(point)?;
+        let size = self.size.context("Missing game capture dimensions")?;
+        if !platform::foreground_mouse_tap(self.io.target.game, size, at, quick, || {
+            self.io.control.is_active()
+        })? {
+            let gesture = if quick {
+                WindowGesture::QuickTap(at)
+            } else {
+                WindowGesture::Tap(at)
+            };
+            self.send(gesture, at)?;
+        }
+        Ok(())
     }
 
     fn send(&mut self, gesture: WindowGesture, start: [i32; 2]) -> Result<()> {
@@ -125,18 +142,21 @@ impl HomeIo for NativeHome<'_, '_> {
         Ok(frame)
     }
     fn tap(&mut self, point: [f64; 2]) -> Result<()> {
-        if !self.prepare_tap(point)? {
-            return Ok(());
+        self.mouse_tap(point, false)
+    }
+    fn tap_match_button(&mut self, point: [f64; 2], try_touch: bool) -> Result<bool> {
+        let game = self.io.target.game;
+        if try_touch && platform::foreground_input_available(game) {
+            self.yield_to_pointer()?;
+            let at = self.point(point)?;
+            if platform::foreground_touch_tap(game, self.io.target.frame_size, at, || {
+                self.io.control.is_active()
+            })? {
+                return Ok(true);
+            }
         }
-        let at = self.point(point)?;
-        let size = self.size.context("Missing game capture dimensions")?;
-        if !platform::foreground_tap(self.io.target.game, size, at, || {
-            self.io.control.is_active()
-        })? {
-            self.send(WindowGesture::Tap(at), at)?;
-        }
-        self.last_press = Some(Instant::now());
-        Ok(())
+        self.tap(point)?;
+        Ok(false)
     }
     fn tap_ability(&mut self, point: [f64; 2]) -> Result<()> {
         if !self.prepare_tap(point)? {
@@ -147,7 +167,6 @@ impl HomeIo for NativeHome<'_, '_> {
         let game = self.io.target.game;
         let target = platform::gesture_target(game, size, at)?;
         if platform::foreground_tap(game, size, at, || self.io.control.is_active())? {
-            self.last_press = Some(Instant::now());
             return Ok(());
         }
         let anchor = platform::frame_anchor(game, size, at)?;
@@ -157,56 +176,49 @@ impl HomeIo for NativeHome<'_, '_> {
             })?,
             "Hero ability input was interrupted"
         );
-        self.last_press = Some(Instant::now());
         Ok(())
     }
     fn deployment_batch(&self, requested: usize) -> usize {
-        if self.attack_delay.is_zero() {
+        if self.pacing.interval.is_zero() {
             requested
         } else {
             requested.min(1)
         }
     }
-    fn drops(&mut self, points: &[[f64; 2]]) -> Result<()> {
-        if !self.attack_delay.is_zero() {
+    fn drops(&mut self, points: &[[f64; 2]], mode: DropMode) -> Result<()> {
+        if mode == DropMode::Held {
             return self.sequential_drops(points);
         }
         let size = self.size.context("Missing game capture dimensions")?;
         for batch in points.chunks(256) {
-            if let [point] = batch {
-                self.next_contact()?;
-                self.tap(*point)?;
-                continue;
+            if mode == DropMode::Batch
+                && self.pacing.interval.is_zero()
+                && batch.len() > 1
+                && platform::foreground_input_available(self.io.target.game)
+            {
+                self.yield_to_pointer()?;
+                let pixels = batch
+                    .iter()
+                    .map(|&p| self.point(p))
+                    .collect::<Result<Vec<_>>>()?;
+                let start = Instant::now();
+                if platform::touch_frame(self.io.target.game, size, &pixels, || {
+                    self.io.control.is_active()
+                })? {
+                    self.pacing.last_start = Some(start);
+                    self.progress(format!(
+                        "Auto Attack / {} simultaneous Windows contacts",
+                        batch.len()
+                    ));
+                    continue;
+                }
             }
-            self.yield_to_pointer()?;
-            let pixels = batch
-                .iter()
-                .map(|&p| self.point(p))
-                .collect::<Result<Vec<_>>>()?;
-            self.next_contact()?;
-            let touched = platform::touch_frame(self.io.target.game, size, &pixels, || {
-                self.io.control.is_active()
-            })?;
-            if touched {
-                self.last_press = Some(Instant::now());
-            } else {
-                self.sequential_drops(batch)?;
+            for &point in batch {
+                self.mouse_tap(point, true)?;
             }
             if batch.len() > 1 {
-                let input = if touched {
-                    "simultaneous Windows contacts"
-                } else {
-                    "individual taps"
-                };
-                self.progress(format!("Auto Attack / {} {input}", batch.len()));
+                self.progress(format!("Auto Attack / {} individual taps", batch.len()));
             }
-        }
-        Ok(())
-    }
-    fn sequential_drops(&mut self, points: &[[f64; 2]]) -> Result<()> {
-        for &point in points {
-            self.next_contact()?;
-            self.tap(point)?;
         }
         Ok(())
     }
@@ -297,9 +309,22 @@ pub(super) struct Session {
     pub step: &'static str,
     walls: walls::Round,
     attack: attack::AttackSession,
+    pacing: AttackPacing,
     recheck: bool,
     recoveries: u8,
     finished: bool,
+}
+
+impl SearchState {
+    fn requalify_scout(&mut self, attack: &mut attack::AttackSession, frame: &Frame) -> bool {
+        if self.rechecked_identity || !attack.can_requalify_scout(frame) {
+            return false;
+        }
+        self.rechecked_identity = true;
+        self.budget.skips = self.skips_before_match;
+        *attack = attack::AttackSession::default();
+        true
+    }
 }
 
 impl Session {
@@ -314,6 +339,7 @@ impl Session {
             step: "Home Village / prepare",
             walls: walls::Round::default(),
             attack: attack::AttackSession::default(),
+            pacing: AttackPacing::default(),
             recheck: false,
             recoveries: 0,
             finished: false,
@@ -447,6 +473,7 @@ impl Session {
                         return Ok(Outcome::Continue);
                     };
                     self.attack = session;
+                    self.pacing.last_start = None;
                     if let Some(reason) = progress {
                         report(RuntimeEvent::Step(format!(
                             "Auto Attack / progress base overrides loot minimum: {reason}"
@@ -458,17 +485,17 @@ impl Session {
                 other => Ok(other),
             };
         }
+        self.pacing.interval = if self.phase == Phase::Deployment {
+            Duration::from_millis(cfg.attack_click_delay_ms.into())
+        } else {
+            Duration::ZERO
+        };
         let mut home = NativeHome {
             io,
             report,
             step: &mut self.step,
             size: None,
-            last_press: None,
-            attack_delay: if self.phase == Phase::Deployment {
-                Duration::from_millis(cfg.attack_click_delay_ms.into())
-            } else {
-                Duration::ZERO
-            },
+            pacing: &mut self.pacing,
         };
         match self.phase {
             Phase::Matchmaking => {
@@ -484,6 +511,13 @@ impl Session {
                         if let Err(error) =
                             attack::deploy_around_and_return(&mut home, &mut self.attack)
                         {
+                            if error.is::<attack::OpponentMismatch>()
+                                && state.requalify_scout(&mut self.attack, &home.frame()?)
+                            {
+                                self.phase = Phase::Scouting;
+                                home.progress("Rechecking the opponent and loot after the scout name became unreadable or changed".into());
+                                return Ok(Outcome::Continue);
+                            }
                             if !error.is::<attack::UnmappedScout>()
                                 || !self.attack.same_scout(&home.frame()?)
                             {
@@ -534,6 +568,115 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_deployment_sends_zero_delay_and_paced_drops_and_honors_pause() -> Result<()> {
+        use crate::{
+            ocr::{Backend, OcrEngine},
+            platform::WindowCapture,
+            runtime::{RuntimeControl, Target},
+            statistics::StatsStore,
+        };
+        let hud = Frame::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/home/attack/battle-hud.png"),
+        )?;
+        let points: Vec<_> = (0..12).map(|i| [0.20 + 0.02 * f64::from(i), 0.4]).collect();
+        let control = RuntimeControl::new(true);
+        let dir = tempfile::tempdir()?;
+        let stats = StatsStore::beside(&dir.path().join("config.json"));
+        let mut ocr = OcrEngine::new(Backend::Cpu)?;
+        let clicks = platform::fixture::with_battle_window(&hud, |game| {
+            let mut target = Target {
+                game,
+                capture: WindowCapture::new(game.hwnd())?,
+                frame_size: [0; 2],
+                focused: false,
+            };
+            let mut flow = NativeFlow {
+                target: &mut target,
+                stats: &stats,
+                ocr: &mut ocr,
+                control: &control,
+                clock: Instant::now(),
+                check_progress: false,
+                skip_only: None,
+                reveal: Default::default(),
+                clicked_scout: None,
+                visible_next: None,
+                last_frame: None,
+                last_input: None,
+            };
+            let mut home = NativeHome {
+                io: &mut flow,
+                report: &mut |_| {},
+                step: &mut "deployment",
+                size: None,
+                pacing: &mut AttackPacing::default(),
+            };
+            assert!(attack::deployment_tap_visible(&home.frame()?, points[0]));
+            assert_eq!(home.deployment_batch(points.len()), points.len());
+            let start = Instant::now();
+            home.drops(&points, DropMode::Batch)?;
+            println!(
+                "{} zero-delay placements submitted in {:?}",
+                points.len(),
+                start.elapsed()
+            );
+
+            home.pacing.interval = Duration::from_millis(100);
+            assert_eq!(home.deployment_batch(points.len()), 1);
+            for point in &points[..3] {
+                let previous = home.pacing.last_start.unwrap();
+                home.drops(&[*point], DropMode::Individual)?;
+                assert!(home.pacing.last_start.unwrap() - previous >= home.pacing.interval);
+            }
+            control.pause();
+            assert!(home.drops(&points[..1], DropMode::Held).is_err());
+            home.pacing.interval = Duration::ZERO;
+            assert!(home.drops(&points, DropMode::Batch).is_err());
+            Ok(())
+        })?;
+        assert_eq!(clicks, points.len() + 3);
+        Ok(())
+    }
+
+    #[test]
+    fn attack_click_interval_credits_delivery_and_verification_time() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut pacing = AttackPacing {
+            interval: ms(250),
+            last_start: None,
+        };
+        assert_eq!(pacing.remaining(start), Duration::ZERO);
+        pacing.last_start = Some(start);
+        assert_eq!(pacing.remaining(start + ms(85)), ms(165));
+        assert_eq!(pacing.remaining(start + ms(400)), Duration::ZERO);
+        pacing.interval = Duration::ZERO;
+        assert_eq!(pacing.remaining(start), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_scout_name_recheck_discards_the_survey_and_restores_the_skip_budget_once() -> Result<()> {
+        let frame = Frame::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/home/attack/emoji-scout.png"),
+        )?;
+        let mut attack = attack::AttackSession::qualified(&frame)?;
+        let mut state = SearchState {
+            skips_before_match: 37,
+            ..SearchState::default()
+        };
+        assert!(state.requalify_scout(&mut attack, &frame));
+        assert!(!attack.same_scout(&frame));
+        assert_eq!((state.total, state.budget.skips), (0, 37));
+        attack = attack::AttackSession::qualified(&frame)?;
+        assert!(!state.requalify_scout(&mut attack, &frame));
+        state.confirmed(1, 2., &mut |_| {});
+        assert!(state.requalify_scout(&mut attack, &frame));
+        Ok(())
+    }
 
     #[test]
     fn repeated_attack_starts_a_fresh_search_after_each_verified_return() {

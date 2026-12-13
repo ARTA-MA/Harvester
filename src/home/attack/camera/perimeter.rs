@@ -20,6 +20,15 @@ pub(in crate::home::attack) enum Half {
     LowerLeft,
 }
 
+impl Half {
+    fn pan_step(self) -> &'static str {
+        match self {
+            Self::UpperRight => "Around the Base / pan to upper-right",
+            Self::LowerLeft => "Around the Base / pan to lower-left",
+        }
+    }
+}
+
 pub(super) fn clear_of_hud([x, y]: Point) -> bool {
     (0.026..0.975).contains(&x)
         && (0.025..0.810).contains(&y)
@@ -28,6 +37,31 @@ pub(super) fn clear_of_hud([x, y]: Point) -> bool {
             || (0.385..0.615).contains(&x) && y < 0.136
             || x < 0.41 && y > 0.735
             || x > 0.80 && y > 0.665)
+}
+
+pub(super) fn shoreline_water(frame: &Frame, point: Point) -> bool {
+    let x = (point[0] * frame.width as f64).round() as usize;
+    let y = (point[1] * frame.height as f64).round() as usize;
+    let step = (frame.height / 75).max(1);
+    if x >= frame.width || y < 6 * step || y + 3 * step >= frame.height {
+        return false;
+    }
+    let [r, _, b] = rgb(frame, x, y);
+    if r > b + 10 {
+        return false;
+    }
+    let offshore = (1..=3).all(|n| {
+        let [r, g, b] = rgb(frame, x, y + n * step);
+        g - r > 20 && b - g > 10
+    });
+    offshore
+        && (2..=6)
+            .filter(|n| {
+                let [r, _, b] = rgb(frame, x, y - n * step);
+                r >= b
+            })
+            .count()
+            >= 2
 }
 
 fn maximum_zoom(io: &mut impl HomeIo, mut frame: Frame) -> Result<Frame> {
@@ -74,22 +108,13 @@ const SE: usize = 2;
 const SW: usize = 3;
 const TOTEM_INSET: f64 = 0.36;
 
-fn settled_pan(
+fn settled_view(
     io: &mut impl HomeIo,
-    half: Half,
-    travel: Point,
-    start: Point,
+    scout: Option<&Opponent>,
     locate: impl Fn(&Frame) -> Result<Point>,
 ) -> Result<(Frame, Frame, Point)> {
-    let step = match half {
-        Half::UpperRight => "Around the Base / pan to upper-right",
-        Half::LowerLeft => "Around the Base / pan to lower-left",
-    };
-    let from = [0.5, 0.46];
-    let to = [from[0] + travel[0], from[1] + travel[1]];
-    io.step(step);
-    io.drag(from, to, Duration::from_millis(120))?;
     let mut previous = None;
+    let mut name_mismatch = false;
     for _ in 0..18 {
         io.wait(Duration::from_millis(35))?;
         let frame = io.frame()?;
@@ -105,19 +130,31 @@ fn settled_pan(
         if !still {
             continue;
         }
+        // The moving terrain behind a short name can settle later than the map.
+        // Accept the camera position and the qualifying name on the same capture.
+        name_mismatch = scout.is_some_and(|opponent| opponent.verify(&frame).is_err());
+        if name_mismatch {
+            continue;
+        }
         let Ok(offset) = locate(&now) else {
             continue;
         };
-        let delta = [offset[0] - start[0], offset[1] - start[1]];
-        ensure!(
-            (0..2)
-                .all(|axis| travel[axis].abs() < 0.01
-                    || delta[axis] * travel[axis].signum() >= -0.014),
-            "The map moved opposite to the requested camera drag"
-        );
         return Ok((frame, now, offset));
     }
-    bail!("The requested camera drag did not produce a settled, registered battlefield")
+    if name_mismatch {
+        return Err(super::super::OpponentMismatch.into());
+    }
+    bail!("Could not match the settled battlefield to a scouted view")
+}
+
+fn pan_movement(start: Point, end: Point, travel: Point) -> Result<Point> {
+    let delta = [end[0] - start[0], end[1] - start[1]];
+    ensure!(
+        (0..2)
+            .all(|axis| travel[axis].abs() < 0.01 || delta[axis] * travel[axis].signum() >= -0.014),
+        "The map moved opposite to the requested camera pan"
+    );
+    Ok(delta)
 }
 
 struct BorderProbe<'a> {
@@ -389,18 +426,21 @@ impl<'a> Perimeter<'a> {
 
     fn pan(&mut self, io: &mut impl HomeIo, half: Half) -> Result<(Frame, bool)> {
         let start = self.offset;
+        let travel = self.pan_delta(half);
+        let from = [0.5, 0.46];
+        let to = [from[0] + travel[0], from[1] + travel[1]];
+        io.step(half.pan_step());
+        io.drag(from, to, Duration::from_millis(120))?;
         let (frame, reference, offset) =
-            settled_pan(io, half, self.pan_delta(half), start, |now| {
+            settled_view(io, self.probe.as_ref().map(|p| p.opponent), |now| {
                 let delta = translation(&self.reference, now)?;
                 Ok([start[0] + delta[0], start[1] + delta[1]])
             })?;
+        let movement = pan_movement(start, offset, travel)?;
         self.offset = offset;
         self.reference = reference;
         let frame = self.observe(io, frame)?;
-        Ok((
-            frame,
-            (offset[0] - start[0]).abs() + (offset[1] - start[1]).abs() > 0.018,
-        ))
+        Ok((frame, movement[0].abs() + movement[1].abs() > 0.018))
     }
 
     fn corner_on_screen(&self, offset: Point, half: Half) -> Option<Point> {

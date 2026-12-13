@@ -21,6 +21,7 @@ impl Reveal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sample {
     NoPanel,
+    NoNext,
     Panel(Option<[i64; 2]>),
 }
 
@@ -34,7 +35,8 @@ pub(super) enum ProgressCheck {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NextRoute {
-    Foreground,
+    ForegroundTouch,
+    ForegroundMouse,
     WindowHold(usize),
     WindowTap(usize),
 }
@@ -55,6 +57,7 @@ pub(super) trait FlowIo {
 pub(super) enum Scan {
     Stable { pair: [i64; 2], saw_clouds: bool },
     MissingPanel,
+    MissingNext,
     Unstable,
     Cancelled,
 }
@@ -70,7 +73,7 @@ fn next_frame(io: &mut impl FlowIo, frame_started: f64, deadline: f64) {
 pub(super) fn scan(io: &mut impl FlowIo, stable_timeout: f64, panel_timeout: f64) -> Result<Scan> {
     let deadline = io.now() + panel_timeout;
     let mut reader = None;
-    let mut saw_panel = false;
+    let mut timeout_reason = Scan::MissingPanel;
     let mut saw_clouds = false;
     while io.alive() {
         let started = io.now();
@@ -87,8 +90,12 @@ pub(super) fn scan(io: &mut impl FlowIo, stable_timeout: f64, panel_timeout: f64
                 saw_clouds = true;
                 reader = None;
             }
+            Sample::NoNext => {
+                timeout_reason = Scan::MissingNext;
+                reader = None;
+            }
             Sample::Panel(pair) => {
-                saw_panel = true;
+                timeout_reason = Scan::Unstable;
                 let reading =
                     reader.get_or_insert_with(|| StableReader::new(started, 0.0, stable_timeout));
                 match reading.step(now, pair, true) {
@@ -101,11 +108,7 @@ pub(super) fn scan(io: &mut impl FlowIo, stable_timeout: f64, panel_timeout: f64
             }
         }
         if now >= deadline {
-            return Ok(if saw_panel {
-                Scan::Unstable
-            } else {
-                Scan::MissingPanel
-            });
+            return Ok(timeout_reason);
         }
         next_frame(io, started, deadline);
     }
@@ -129,12 +132,7 @@ pub(super) fn click_and_confirm(
     retry: bool,
 ) -> Result<ClickResult> {
     let mut last_posted = None;
-    // Alt+Tab may change focus between attempts. Check again on the verified retry.
-    let foreground = targets
-        .first()
-        .copied()
-        .filter(|_| io.foreground_available())
-        .map(|target| (target, NextRoute::Foreground));
+    let mut foreground = [NextRoute::ForegroundMouse, NextRoute::ForegroundTouch].into_iter();
     // A queued hold can leave both the panel and loot unchanged. On the
     // verified retry, use the short tap also used by the matchmaking menus.
     let window_route = if retry {
@@ -142,12 +140,15 @@ pub(super) fn click_and_confirm(
     } else {
         NextRoute::WindowHold
     };
-    let windows = targets.iter().map(|&target| (target, window_route(target)));
-    for (attempt, (target, route)) in foreground.into_iter().chain(windows).enumerate() {
+    let mut windows = targets.iter().copied();
+    let mut attempted = false;
+    while windows.len() > 0
+        || (!targets.is_empty() && foreground.len() > 0 && io.foreground_available())
+    {
         if !io.alive() {
             return Ok(ClickResult::Cancelled(last_posted));
         }
-        if attempt > 0 {
+        if attempted {
             // A late response may arrive between candidate input surfaces.
             match io.sample(None)? {
                 Sample::NoPanel => {
@@ -160,7 +161,7 @@ pub(super) fn click_and_confirm(
                     ProgressCheck::Changed => return Ok(ClickResult::Changed(last_posted)),
                     ProgressCheck::Ordinary => {}
                 },
-                Sample::Panel(_) => return Ok(ClickResult::Changed(last_posted)),
+                Sample::NoNext | Sample::Panel(_) => return Ok(ClickResult::Changed(last_posted)),
             }
         }
         if !io.ready_for_next(expected)? {
@@ -169,6 +170,18 @@ pub(super) fn click_and_confirm(
         if !io.alive() {
             return Ok(ClickResult::Cancelled(last_posted));
         }
+        // Focus can change during confirmation or while obtaining the fresh
+        // button position. Choose the next unused route immediately before input.
+        let (target, route) = if io.foreground_available()
+            && let Some(route) = foreground.next()
+        {
+            (targets[0], route)
+        } else if let Some(target) = windows.next() {
+            (target, window_route(target))
+        } else {
+            break;
+        };
+        attempted = true;
         if !io.click(route)? {
             continue;
         }
@@ -182,8 +195,10 @@ pub(super) fn click_and_confirm(
             if !io.alive() {
                 break;
             }
-            let Sample::Panel(pair) = sample else {
-                return Ok(ClickResult::Accepted(target));
+            let pair = match sample {
+                Sample::NoPanel => return Ok(ClickResult::Accepted(target)),
+                Sample::NoNext => None,
+                Sample::Panel(pair) => pair,
             };
             let changed = pair.filter(|value| *value != expected);
             if let StableStep::Stable(pair) = replacement.step(io.now(), changed, true) {
@@ -231,7 +246,8 @@ mod tests {
         progress: ProgressCheck,
         decline_first_click: bool,
         try_foreground: bool,
-        foreground_clicks: usize,
+        focus_at: Option<f64>,
+        accepted_foreground: Option<NextRoute>,
         routes: Vec<NextRoute>,
         reveal_at: f64,
         preflight_lost: bool,
@@ -277,14 +293,16 @@ mod tests {
             !self.same_opponent
         }
         fn foreground_available(&self) -> bool {
-            self.try_foreground
+            self.try_foreground || self.focus_at.is_some_and(|at| self.time >= at)
         }
         fn click(&mut self, route: NextRoute) -> Result<bool> {
             self.routes.push(route);
             let target = match route {
                 NextRoute::WindowHold(target) | NextRoute::WindowTap(target) => target,
-                NextRoute::Foreground => {
-                    self.foreground_clicks += 1;
+                NextRoute::ForegroundTouch | NextRoute::ForegroundMouse => {
+                    if self.accepted_foreground == Some(route) {
+                        self.hides_at = Some(self.time);
+                    }
                     return Ok(true);
                 }
             };
@@ -343,48 +361,46 @@ mod tests {
         assert_eq!(scan(&mut absent, 0.05, limit)?, Scan::MissingPanel);
         assert_eq!(absent.time, limit);
 
-        for samples in [
-            vec![Sample::Panel(None); 100],
-            [Sample::NoPanel, Sample::Panel(Some([1, 2]))].repeat(100),
+        for (samples, expected) in [
+            (vec![Sample::Panel(None); 100], Scan::Unstable),
+            (vec![Sample::NoNext; 100], Scan::MissingNext),
+            (
+                [Sample::NoPanel, Sample::Panel(Some([1, 2]))].repeat(100),
+                Scan::Unstable,
+            ),
         ] {
             let mut unreadable = Fake {
                 samples: samples.into(),
                 ..Fake::default()
             };
-            assert_eq!(scan(&mut unreadable, 0.05, limit)?, Scan::Unstable);
+            assert_eq!(scan(&mut unreadable, 0.05, limit)?, expected);
             assert_eq!(unreadable.time, limit);
             assert!(unreadable.clicks.is_empty());
         }
         Ok(())
     }
 
-    #[cfg(windows)]
     #[test]
-    fn search_keeps_reading_and_confirming_during_a_long_task_switch() -> Result<()> {
-        use windows_sys::Win32::UI::{
-            Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState, VK_MENU, VK_TAB},
-            WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW},
+    fn disappearing_next_with_loot_still_visible_does_not_confirm_a_skip() -> Result<()> {
+        let mut io = Fake {
+            transition: [Sample::NoNext; 200].into(),
+            samples: [Sample::NoNext].into(),
+            ..Fake::default()
         };
-        // Use this test thread's keyboard state only. No system input or actual
-        // task switching is needed to keep Alt and Tab down for the simulated run.
-        let mut msg = MSG::default();
-        unsafe {
-            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-        }
-        struct Keyboard([u8; 256]);
-        impl Drop for Keyboard {
-            fn drop(&mut self) {
-                unsafe { SetKeyboardState(self.0.as_ptr()) };
-            }
-        }
-        let mut original = Keyboard([0; 256]);
-        assert_ne!(unsafe { GetKeyboardState(original.0.as_mut_ptr()) }, 0);
-        let mut held = original.0;
-        held[VK_MENU as usize] = 0x80;
-        held[VK_TAB as usize] = 0x80;
-        assert_ne!(unsafe { SetKeyboardState(held.as_ptr()) }, 0);
+        assert_eq!(
+            click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
+            ClickResult::Changed(Some(1))
+        );
+        assert_eq!(io.clicks, [(1, 0.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_task_switch_keeps_window_clicks_available_until_foreground_input_returns()
+    -> Result<()> {
         let mut io = Fake {
             accepted: Some(1),
+            accepted_foreground: Some(NextRoute::ForegroundMouse),
             ..Fake::default()
         };
         for _ in 0..33 {
@@ -396,7 +412,15 @@ mod tests {
                 ClickResult::Accepted(1)
             );
         }
-        assert!(io.time > 32.0 && io.clicks.len() == 33);
+        assert!(io.time > 32.);
+        assert_eq!(io.routes, vec![NextRoute::WindowHold(1); 33]);
+        io.hides_at = None;
+        io.try_foreground = true;
+        assert_eq!(
+            click_and_confirm(&mut io, &[1], [12, 34], false)?,
+            ClickResult::Accepted(1)
+        );
+        assert_eq!(io.routes.last(), Some(&NextRoute::ForegroundMouse));
         Ok(())
     }
 
@@ -422,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn ignored_foreground_mouse_falls_back_to_the_window_after_verification() -> Result<()> {
+    fn ignored_foreground_contacts_fall_back_after_verification() -> Result<()> {
         let mut io = Fake {
             try_foreground: true,
             accepted: Some(1),
@@ -432,9 +456,15 @@ mod tests {
             click_and_confirm(&mut io, &[1], [12, 34], false)?,
             ClickResult::Accepted(1)
         );
-        assert_eq!(io.foreground_clicks, 1);
-        assert_eq!(io.clicks.len(), 1);
-        assert!(io.clicks[0].1 >= CLICK_TIMEOUT);
+        assert_eq!(
+            io.routes,
+            [
+                NextRoute::ForegroundMouse,
+                NextRoute::ForegroundTouch,
+                NextRoute::WindowHold(1)
+            ]
+        );
+        assert!(io.clicks[0].1 >= 2.0 * CLICK_TIMEOUT);
 
         let mut late = Fake {
             try_foreground: true,
@@ -445,7 +475,26 @@ mod tests {
             click_and_confirm(&mut late, &[1], [12, 34], false)?,
             ClickResult::Accepted(1)
         );
-        assert!(late.clicks.is_empty());
+        assert_eq!(late.routes, [NextRoute::ForegroundMouse]);
+        Ok(())
+    }
+
+    #[test]
+    fn alt_tab_during_a_background_hold_uses_the_foreground_mouse_on_the_same_pass() -> Result<()> {
+        let mut io = Fake {
+            focus_at: Some(0.1),
+            accepted_foreground: Some(NextRoute::ForegroundMouse),
+            ..Fake::default()
+        };
+        assert_eq!(
+            click_and_confirm(&mut io, &[1, 2], [12, 34], false)?,
+            ClickResult::Accepted(1)
+        );
+        assert_eq!(
+            io.routes,
+            [NextRoute::WindowHold(1), NextRoute::ForegroundMouse]
+        );
+        assert!(io.time >= CLICK_TIMEOUT);
         Ok(())
     }
 
@@ -463,7 +512,10 @@ mod tests {
             click_and_confirm(&mut io, &[1], [12, 34], true)?,
             ClickResult::Accepted(1)
         );
-        assert_eq!(io.routes, [NextRoute::WindowHold(1), NextRoute::Foreground]);
+        assert_eq!(
+            io.routes,
+            [NextRoute::WindowHold(1), NextRoute::ForegroundMouse]
+        );
         Ok(())
     }
 
@@ -481,7 +533,8 @@ mod tests {
         assert_eq!(
             io.routes,
             [
-                NextRoute::Foreground,
+                NextRoute::ForegroundMouse,
+                NextRoute::ForegroundTouch,
                 NextRoute::WindowHold(1),
                 NextRoute::WindowHold(2)
             ]
@@ -492,7 +545,14 @@ mod tests {
             click_and_confirm(&mut io, &[1, 2], expected, true)?,
             ClickResult::Accepted(1)
         );
-        assert_eq!(io.routes, [NextRoute::Foreground, NextRoute::WindowTap(1)]);
+        assert_eq!(
+            io.routes,
+            [
+                NextRoute::ForegroundMouse,
+                NextRoute::ForegroundTouch,
+                NextRoute::WindowTap(1)
+            ]
+        );
 
         let mut cancelled = Fake {
             cancel_at: Some(0.1),

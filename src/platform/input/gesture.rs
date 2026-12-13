@@ -21,6 +21,8 @@ use windows_sys::Win32::{
 #[derive(Clone, Copy, Debug)]
 pub enum WindowGesture {
     Tap([i32; 2]),
+    /// Ordered down/up for a placement whose stack count will be checked afterwards.
+    QuickTap([i32; 2]),
     Drag {
         from: [i32; 2],
         to: [i32; 2],
@@ -160,7 +162,9 @@ pub fn dispatch_gesture(
     let dispatch = || dispatch_window_gesture(game, target, frame_size, gesture, active);
     use crate::diagnostics::input;
     match gesture {
-        WindowGesture::Tap(at) => input("tap", "window", frame_size, &[at], 0, dispatch),
+        WindowGesture::Tap(at) | WindowGesture::QuickTap(at) => {
+            input("tap", "window", frame_size, &[at], 0, dispatch)
+        }
         WindowGesture::Drag { from, to, .. } => {
             input("drag", "window", frame_size, &[from, to], 0, dispatch)
         }
@@ -192,7 +196,7 @@ fn dispatch_window_gesture(
         frame_size,
     };
     let (start, drag) = match gesture {
-        WindowGesture::Tap(at) => (at, None),
+        WindowGesture::Tap(at) | WindowGesture::QuickTap(at) => (at, None),
         WindowGesture::Drag { from, to, duration } => {
             ensure!(
                 !duration.is_zero() && duration <= Duration::from_secs(5) && from != to,
@@ -230,6 +234,12 @@ fn dispatch_window_gesture(
     if !active() {
         return Ok(false);
     }
+    if drag.is_none()
+        && let Ok(hover) = surface.point([start[0].saturating_sub(2), start[1]], false)
+        && hover != last
+    {
+        post_mouse(target, WM_MOUSEMOVE, 0, hover)?;
+    }
     post_mouse(target, WM_MOUSEMOVE, 0, last)?;
     post_mouse(target, WM_LBUTTONDOWN, 1, last)?;
     let result = (|| -> Result<bool> {
@@ -247,6 +257,15 @@ fn dispatch_window_gesture(
                 let position = surface.point(point, false)?;
                 post_mouse(target, WM_MOUSEMOVE, 1, position)?;
                 last = position;
+            }
+        } else if matches!(gesture, WindowGesture::Tap(_)) {
+            // Brief contact hold prevents background emulators from coalescing
+            // a down and up into a single ignored frame.
+            for _ in 0..2 {
+                if !active() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(12));
             }
         }
         Ok(true)

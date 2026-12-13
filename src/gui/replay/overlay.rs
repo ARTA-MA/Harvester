@@ -11,13 +11,13 @@ use windows_sys::Win32::Graphics::Gdi::*;
 
 pub(super) fn panels(
     dir: &Path,
+    fonts: &Fonts,
     mut history: VecDeque<String>,
     events: &[Timed],
     start: u64,
     end: u64,
 ) -> Result<()> {
-    let fonts = Fonts::new()?;
-    let mut model = Dashboard::new(Config::default(), PathBuf::new());
+    let mut model = Dashboard::new(Config::default(), PathBuf::new(), fonts.clone());
     model.tab = Tab::Activity;
     model.motion = Motion::new(Tab::Activity);
     model.has_replays = false;
@@ -31,7 +31,7 @@ pub(super) fn panels(
             .map(|(t, v)| (t.to_string(), v.to_string()))
             .collect();
         let file = format!("activity-{index}.png");
-        render(&dir.join(&file), &model, &fonts)?;
+        render(&dir.join(&file), &model, fonts)?;
         writeln!(
             list,
             "file '{file}'\noption framerate 1000\nduration {:.3}",
@@ -282,5 +282,39 @@ mod tests {
     fn points_use_the_playable_crop() {
         assert_eq!(marker([820, 450], [20, 0, 1600, 900]), Some((2880, 580)));
         assert_eq!(marker([4, 4], [20, 0, 1600, 900]), None);
+    }
+
+    #[test]
+    fn repeated_exports_render_the_same_lettering_as_the_dashboard() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fonts = Fonts::new()?;
+        let message = "Around the Base / deploy lower-left half of troop stacks";
+        let mut model = Dashboard::new(Config::default(), PathBuf::new(), fonts.clone());
+        model.tab = Tab::Activity;
+        model.motion = Motion::new(Tab::Activity);
+        model.has_replays = false;
+        model.history.push_back(("00:23".into(), message.into()));
+        let live = dir.path().join("live.png");
+        render(&live, &model, &fonts)?;
+        let expected = fs::read(live)?;
+        for _ in 0..6 {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        panels(
+                            dir.path(),
+                            &fonts,
+                            [format!("00:23  {message}")].into(),
+                            &[],
+                            0,
+                            1000,
+                        )
+                    })
+                    .join()
+                    .unwrap()
+            })?;
+            assert!(fs::read(dir.path().join("activity-0.png"))? == expected);
+        }
+        Ok(())
     }
 }

@@ -113,7 +113,7 @@ struct NativeFlow<'a> {
     skip_only: Option<crate::home::attack::AttackSession>,
     reveal: flow::Reveal,
     clicked_scout: Option<crate::home::attack::AttackSession>,
-    visible_next: Option<([usize; 2], [i32; 2])>,
+    visible_next: Option<([usize; 2], crate::home::attack::NextButton)>,
     last_frame: Option<Frame>,
     last_input: Option<([i64; 2], [[Frame; 2]; 2])>,
 }
@@ -128,6 +128,9 @@ impl FlowIo for NativeFlow<'_> {
         thread::sleep(Duration::from_secs_f64(seconds));
     }
     fn ready_for_next(&mut self, expected: [i64; 2]) -> Result<bool> {
+        if !self.control.is_active() {
+            return Ok(false);
+        }
         Ok(
             self.sample(Some(expected))? == Sample::Panel(Some(expected))
                 && self.skip_only.as_ref().is_none_or(|scout| {
@@ -145,9 +148,9 @@ impl FlowIo for NativeFlow<'_> {
             self.reveal.ready(self.now(), false);
             return Ok(Sample::NoPanel);
         };
-        let Some(point) = crate::home::attack::next_button(&frame) else {
+        let Some(button) = crate::home::attack::next_button(&frame) else {
             self.reveal.ready(self.now(), false);
-            return Ok(Sample::Panel(None));
+            return Ok(Sample::NoNext);
         };
         // At reveal time the icon boxes grow with saturation, clipping trailing
         // digits across multiple captures. Allow the HUD transition to finish.
@@ -155,13 +158,7 @@ impl FlowIo for NativeFlow<'_> {
             return Ok(Sample::Panel(None));
         }
         let size = self.target.frame_size;
-        self.visible_next = Some((
-            size,
-            [
-                (point[0] * size[0] as f64) as i32,
-                (point[1] * size[1] as f64) as i32,
-            ],
-        ));
+        self.visible_next = Some((size, button));
         let crops = [wide, narrow];
         // During click confirmation, unchanged pixels still depict the previous loot.
         // A replacement pair always receives three independent OCR calls.
@@ -233,7 +230,7 @@ impl FlowIo for NativeFlow<'_> {
             })
     }
     fn foreground_available(&self) -> bool {
-        platform::game_focused(self.target.game)
+        platform::foreground_input_available(self.target.game)
     }
     fn click(&mut self, route: NextRoute) -> Result<bool> {
         let game = self.target.game;
@@ -241,15 +238,21 @@ impl FlowIo for NativeFlow<'_> {
             return Ok(false);
         }
         let active = || self.control.is_active();
-        let Some((size, point)) = self.visible_next.take() else {
+        let Some((size, button)) = self.visible_next.take() else {
             return Ok(false);
         };
+        let at = match route {
+            NextRoute::ForegroundMouse => button.body,
+            _ => button.label,
+        };
+        let point = std::array::from_fn(|axis| (at[axis] * size[axis] as f64) as i32);
         self.clicked_scout = self
             .last_frame
             .as_ref()
             .and_then(|frame| crate::home::attack::AttackSession::qualified(frame).ok());
         match route {
-            NextRoute::Foreground => platform::foreground_tap(game, size, point, active),
+            NextRoute::ForegroundTouch => platform::foreground_touch_tap(game, size, point, active),
+            NextRoute::ForegroundMouse => platform::foreground_tap(game, size, point, active),
             NextRoute::WindowTap(target) => platform::dispatch_gesture(
                 game,
                 target as HWND,
@@ -270,6 +273,7 @@ impl FlowIo for NativeFlow<'_> {
 #[derive(Default)]
 struct SearchState {
     skips_before_match: i64,
+    rechecked_identity: bool,
     unmappable: Option<crate::home::attack::AttackSession>,
     budget: Budget,
     total: u64,
@@ -284,6 +288,7 @@ struct PendingSkip {
 }
 impl SearchState {
     fn confirmed(&mut self, target: usize, now: f64, report: &mut impl FnMut(RuntimeEvent)) {
+        self.rechecked_identity = false;
         self.unmappable = None;
         self.retried_next = None;
         self.cached_target = Some(target);
@@ -321,6 +326,12 @@ fn inspect_base(
             }
             return Ok(Outcome::Failure(format!(
                 "Loot panel did not appear within {} s",
+                cfg.panel_timeout
+            )));
+        }
+        Scan::MissingNext => {
+            return Ok(Outcome::Failure(format!(
+                "Scouting timed out after {} s. Harvester could not confirm the Next button on the last visible loot panel",
                 cfg.panel_timeout
             )));
         }

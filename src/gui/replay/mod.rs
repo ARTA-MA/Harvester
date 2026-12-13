@@ -2,6 +2,7 @@ mod capture;
 mod export;
 mod overlay;
 
+use super::paint::Fonts;
 use anyhow::{Context, Result};
 use harvester::{
     config::Config,
@@ -121,6 +122,7 @@ fn apply_activity(history: &mut VecDeque<String>, e: &Timed) {
     }
 }
 struct Recording {
+    fonts: Fonts,
     game: GameWindow,
     start: Instant,
     unix_us: u64,
@@ -217,6 +219,7 @@ impl Listener {
     }
 }
 pub(super) struct Recorder {
+    fonts: Fonts,
     pub listener: Listener,
     capture: Option<JoinHandle<()>>,
     notify: mpsc::Sender<String>,
@@ -224,10 +227,11 @@ pub(super) struct Recorder {
     exports: Arc<AtomicUsize>,
     export_lock: Arc<Mutex<()>>,
 }
-impl Default for Recorder {
-    fn default() -> Self {
+impl Recorder {
+    pub fn new(fonts: Fonts) -> Self {
         let (notify, messages) = mpsc::channel();
         Self {
+            fonts,
             listener: Listener::default(),
             capture: None,
             notify,
@@ -236,8 +240,6 @@ impl Default for Recorder {
             export_lock: Arc::default(),
         }
     }
-}
-impl Recorder {
     pub fn folder(path: &Path) -> PathBuf {
         path.parent().unwrap_or(Path::new(".")).join("replays")
     }
@@ -260,6 +262,7 @@ impl Recorder {
             .filter(|p| p.is_file())
             .unwrap_or_else(|| "ffmpeg.exe".into());
         let r = Arc::new(Recording {
+            fonts: self.fonts.clone(),
             game,
             start: Instant::now(),
             unix_us: SystemTime::now()

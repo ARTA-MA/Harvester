@@ -301,6 +301,50 @@ impl Drop for Fixture {
 }
 
 #[cfg(test)]
+pub(crate) fn with_battle_window(
+    frame: &Frame,
+    run: impl FnOnce(GameWindow) -> Result<()>,
+) -> Result<usize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_NOSIZE, SWP_SHOWWINDOW};
+    let mut fixture = Fixture::new(frame, false)?;
+    fixture.state.stuck_next = true;
+    // PrintWindow needs a rendered surface. Keep this test behind other windows.
+    ensure!(
+        unsafe {
+            SetWindowPos(
+                fixture.hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+        } != 0
+    );
+    let mut capture = WindowCapture::new(fixture.hwnd)?;
+    let paint = Instant::now();
+    loop {
+        fixture.pump();
+        if capture.frame()?.bgr == frame.bgr {
+            break;
+        }
+        ensure!(
+            paint.elapsed() < Duration::from_secs(2),
+            "Battle fixture did not finish painting"
+        );
+        thread::sleep(Duration::from_millis(16));
+    }
+    run(GameWindow::from_hwnd(fixture.hwnd).context("Missing battle fixture window")?)?;
+    fixture.pump();
+    ensure!(
+        !fixture.state.down.get(),
+        "Placement left the mouse button down"
+    );
+    Ok(fixture.state.clicks.get())
+}
+
+#[cfg(test)]
 pub(super) fn show_desktop_probe() -> Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_SHOWWINDOW};
 
@@ -840,15 +884,23 @@ mod tests {
         assert!(gesture_target(game, size, [5, 5]).is_err());
         let target = gesture_target(game, size, at)?;
         assert_eq!(target, input);
-        assert!(dispatch_gesture(
+        for gesture in [
+            WindowGesture::Tap(at),
+            WindowGesture::QuickTap([95, 70]),
+            WindowGesture::QuickTap(at),
+        ] {
+            assert!(dispatch_gesture(game, target, size, gesture, || true)?);
+        }
+        assert!(!dispatch_gesture(
             game,
             target,
             size,
-            WindowGesture::Tap(at),
-            || true
+            WindowGesture::QuickTap(at),
+            || false
         )?);
         fixture.pump();
-        assert_eq!(fixture.state.clicks.get(), 1);
+        assert_eq!(fixture.state.clicks.get(), 3);
+        assert!(!fixture.state.down.get());
         assert_eq!(fixture.state.last.get(), at);
         Ok(())
     }

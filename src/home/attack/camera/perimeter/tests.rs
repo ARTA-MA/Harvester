@@ -1,6 +1,7 @@
 use super::*;
 use std::path::Path;
 
+#[derive(Default)]
 struct RecordedPan {
     frames: std::collections::VecDeque<Frame>,
     drags: Vec<Point>,
@@ -24,11 +25,44 @@ impl HomeIo for RecordedPan {
         unreachable!()
     }
     fn zoom(&mut self, _: Point, _: i16) -> Result<()> {
-        unreachable!()
+        bail!("unexpected zoom while returning to a scouted view")
     }
     fn number(&mut self, _: &Frame) -> Result<Option<i64>> {
         unreachable!()
     }
+}
+
+#[test]
+fn a_settled_scout_pan_waits_for_its_qualifying_name_on_the_same_frame() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/home/attack");
+    let terrain = Frame::load(&root.join("return-pan/scout-lower.png"))?.normalize();
+    let with_hud = |name: &str| -> Result<Frame> {
+        let crop = Frame::load(&root.join(format!("{name}.png")))?;
+        let mut f = terrain.clone();
+        for (y, row) in crop.bgr.chunks_exact(crop.width * 3).enumerate() {
+            let left = y * f.width * 3;
+            f.bgr[left..left + row.len()].copy_from_slice(row);
+        }
+        Ok(f)
+    };
+    let opponent = Opponent::read(&with_hud("scout-name-before-pan")?)?;
+    let wrong = with_hud("opponent-other")?;
+    let after = with_hud("scout-name-after-pan")?;
+    assert!(opponent.verify(&wrong).is_err());
+    let mut io = RecordedPan {
+        frames: [wrong.clone(), wrong.clone(), after].into(),
+        ..Default::default()
+    };
+    let (verified, _, _) = settled_view(&mut io, Some(&opponent), |_| Ok([0.; 2]))?;
+    opponent.verify(&verified)?;
+    assert!(io.frames.is_empty() && io.drags.is_empty());
+    io.frames = std::iter::repeat_n(wrong, 18).collect();
+    assert!(
+        settled_view(&mut io, Some(&opponent), |_| Ok([0.; 2]))
+            .unwrap_err()
+            .is::<crate::home::attack::OpponentMismatch>()
+    );
+    Ok(())
 }
 
 #[test]
@@ -61,7 +95,7 @@ fn battle_uses_the_scouted_sites_after_return_and_resume() -> Result<()> {
             battle_lower.clone(),
         ]
         .into(),
-        drags: Vec::new(),
+        ..Default::default()
     };
     let mut survey = Perimeter::survey(&start);
     let lower = survey.position(&mut io, Half::LowerLeft, start)?;
@@ -89,14 +123,20 @@ fn battle_uses_the_scouted_sites_after_return_and_resume() -> Result<()> {
             error.to_string().contains("outside the playable view"),
             "{error}"
         );
-        let spells = battle.position(&mut io, Half::LowerLeft, returning, &[(24, true)])?;
+        let spells = battle.position(
+            &mut io,
+            Half::LowerLeft,
+            returning,
+            &[(24, true)],
+            |_, _| bail!("unnecessary pan"),
+        )?;
         assert_eq!(battle.points(&spells, Half::LowerLeft, 24, true)?.len(), 24);
         assert_eq!(io.drags.len(), 2);
     }
     // A dropped input still showing the opposite view cannot authorize the lower wave.
     let mut stuck = RecordedPan {
         frames: [battle_upper.clone(), battle_upper.clone()].into(),
-        drags: Vec::new(),
+        ..Default::default()
     };
     assert!(
         battle
@@ -104,17 +144,26 @@ fn battle_uses_the_scouted_sites_after_return_and_resume() -> Result<()> {
                 &mut stuck,
                 Half::LowerLeft,
                 battle_upper.clone(),
-                &[(11, false)]
+                &[(11, false)],
+                |_, _| Ok(false)
             )
             .is_err()
     );
+    assert_eq!(stuck.drags.len(), 1);
     let blank = Frame::solid(battle_upper.width, battle_upper.height, [0; 3]);
     assert!(battle.points(&blank, Half::LowerLeft, 11, false).is_err());
-    let arrived = battle.position(&mut io, Half::LowerLeft, battle_upper, &[(11, false)])?;
+    let arrived = battle.position(
+        &mut io,
+        Half::LowerLeft,
+        battle_upper,
+        &[(11, false)],
+        |_, _| Ok(false),
+    )?;
     assert_eq!(io.drags.len(), 3);
     assert!(io.drags[2][1] < 0.);
-    let resumed = battle.position(&mut io, Half::LowerLeft, arrived, &[(11, false)])?;
-    assert_eq!(io.drags.len(), 3, "unnecessary drag after resume");
+    let resumed = battle.position(&mut io, Half::LowerLeft, arrived, &[(11, false)], |_, _| {
+        bail!("unnecessary pan after resume")
+    })?;
     let actual = battle.points(&resumed, Half::LowerLeft, 11, false)?;
     assert_eq!(actual.len(), 11);
     for (p, expected) in actual.into_iter().zip(lower_sites) {
@@ -459,7 +508,7 @@ fn hidden_border_is_refreshed_from_the_scout_hud_before_using_sites() -> Result<
     use crate::home::attack::{fixture_crop, tests::load};
     let mut scene = load("background-scout");
     // Retain landmarks for camera registration while removing red boundary ink.
-    for p in scene.bgr.chunks_exact_mut(3) {
+    for p in scene.bgr.as_chunks_mut::<3>().0 {
         p[2] = p[0];
     }
     for overlay in [
@@ -469,11 +518,13 @@ fn hidden_border_is_refreshed_from_the_scout_hud_before_using_sites() -> Result<
     ] {
         for (dst, src) in scene
             .bgr
-            .chunks_exact_mut(3)
-            .zip(overlay.bgr.chunks_exact(3))
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(overlay.bgr.as_chunks::<3>().0)
         {
-            if src != [0, 0, 0] {
-                dst.copy_from_slice(src);
+            if *src != [0, 0, 0] {
+                *dst = *src;
             }
         }
     }

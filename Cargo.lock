@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "harvester"
-version = "1.9.5"
+version = "1.9.9"
 dependencies = [
  "anyhow",
  "clap",

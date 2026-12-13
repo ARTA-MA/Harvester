@@ -190,7 +190,9 @@ fn position(
         .map
         .as_mut()
         .context("Missing perimeter map")?
-        .position(io, half, frame, requests)?;
+        .position(io, half, frame, requests, |io, frame| {
+            session.support.before_camera_drag(io, frame)
+        })?;
     session.verify_opponent(&view)?;
     Ok(view)
 }
@@ -271,10 +273,11 @@ fn deploy_half(
                 let points = map.points(frame, half, quota, false)?;
                 // Interleave the three sections and resume at the observed position in the wave.
                 let third = points.len().div_ceil(3);
-                Ok((0..third)
+                let mut route: Vec<_> = (0..third)
                     .flat_map(|i| points[i..].iter().step_by(third).copied())
-                    .skip(quota - (card.count - goal))
-                    .collect())
+                    .collect();
+                route.rotate_left(quota - (card.count - goal));
+                Ok(route)
             })?
         else {
             return Ok(None);

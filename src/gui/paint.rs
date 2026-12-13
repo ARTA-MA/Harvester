@@ -1,5 +1,9 @@
 use anyhow::{Result, ensure};
-use std::{cell::Cell, ptr};
+use std::{
+    cell::Cell,
+    ptr,
+    sync::{Arc, Mutex},
+};
 use windows_sys::Win32::{
     Graphics::{Gdi::HDC, GdiPlus as gp},
     System::LibraryLoader::GetModuleHandleW,
@@ -174,12 +178,20 @@ impl Drop for Face {
         }
     }
 }
-pub struct Fonts {
+struct PaintResources {
     body: Face,
     title: Face,
     app_icon: AppIcon,
     _session: GdiSession,
 }
+
+// All drawing with these native handles is serialized by the mutex. Device contexts
+// and graphics objects are created and destroyed on the thread performing each draw.
+unsafe impl Send for PaintResources {}
+
+#[derive(Clone)]
+pub struct Fonts(Arc<Mutex<PaintResources>>);
+
 impl Fonts {
     pub fn new() -> Result<Self> {
         let mut token = 0;
@@ -192,12 +204,12 @@ impl Fonts {
             "Windows graphics initialization failed"
         );
         let session = GdiSession(token);
-        Ok(Self {
+        Ok(Self(Arc::new(Mutex::new(PaintResources {
             body: Face::load(include_bytes!("../../assets/fonts/Outfit-SemiBold.ttf"))?,
             title: Face::load(include_bytes!("../../assets/fonts/RussoOne-Regular.ttf"))?,
             app_icon: AppIcon::default(),
             _session: session,
-        })
+        }))))
     }
 }
 
@@ -421,6 +433,7 @@ impl Canvas {
     }
 }
 pub fn draw(dc: HDC, scale: f32, fonts: &Fonts, shapes: &[Shape]) {
+    let fonts = fonts.0.lock().unwrap_or_else(|e| e.into_inner());
     let Some(canvas) = Canvas::new(dc, scale) else {
         return;
     };

@@ -153,6 +153,18 @@ fn return_to_village(io: &mut impl HomeIo) -> Result<()> {
     Ok(())
 }
 
+fn finish_round(io: &mut impl HomeIo, round: &mut Round, message: &'static str) -> Result<()> {
+    return_to_village(io)?;
+    // Selecting walls in the Build list zooms the Home Village camera in.
+    // Zoom back out before returning to matchmaking so scouting starts unzoomed.
+    io.step("Walls / zoom out Home Village after wall upgrades");
+    io.zoom([0.5, 0.46], -12)?;
+    io.wait(Duration::from_millis(250))?;
+    round.draining = false;
+    io.step(message);
+    Ok(())
+}
+
 fn reject_dialogs(f: &Frame) -> Result<()> {
     ensure!(
         !screen::goblin(f),
@@ -397,15 +409,23 @@ fn select_on_page(io: &mut impl HomeIo, frame: &Frame, round: &mut Round) -> Res
         );
         io.tap(current.center)?;
         io.step("Walls / inspect selected single Wall and upgrade hammers");
-        let detail = wait_for(
+        let mut detail = wait_for(
             io,
             screen::selected,
             "Wall row did not open a single Wall action bar",
         )?;
-        let before = screen::balances(io, &detail)?;
+        let mut before = screen::balances(io, &detail)?;
+        if balances != before {
+            // A single frame after camera pan can catch an animated effect over a bar.
+            let settled = frame_after(io, 150)?;
+            if screen::selected(&settled) {
+                detail = settled;
+                before = screen::balances(io, &detail)?;
+            }
+        }
         ensure!(
             balances == before,
-            "storage changed while selecting the Wall"
+            "storage changed while selecting the Wall ({balances:?} -> {before:?})"
         );
         let mut view = detail;
         for attempt in 0..4 {
@@ -471,16 +491,22 @@ fn triggered(io: &mut impl HomeIo, mut frame: Frame, threshold: u8) -> Result<bo
 pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()> {
     if !round.draining && round.pending.is_none() {
         io.step("Walls / check Home Village storage fill");
-        let frame = io.frame()?;
-        let list_open = screen::header(&frame).is_some();
+        let mut frame = io.frame()?;
+        let mut list_open = screen::header(&frame).is_some();
+        if !list_open && !screen::home(&frame) {
+            frame = wait_for(
+                io,
+                |f| screen::home(f) || screen::header(f).is_some(),
+                "Home Village storage HUD is missing",
+            )?;
+            list_open = screen::header(&frame).is_some();
+        }
         if list_open {
             reject_dialogs(&frame)?;
             ensure!(
                 !screen::dialog(&frame),
                 "an existing upgrade confirmation needs attention"
             );
-        } else {
-            ensure!(screen::home(&frame), "Home Village storage HUD is missing");
         }
         if !triggered(io, frame, threshold)? {
             if list_open {
@@ -499,16 +525,14 @@ pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()>
     }
     loop {
         if round.probing_shortage && round.rejected_price.iter().any(Option::is_some) {
-            return_to_village(io)?;
-            round.draining = false;
-            io.step("Walls / both wallets exhausted; resource gem offer dismissed");
-            return Ok(());
+            return finish_round(
+                io,
+                round,
+                "Walls / both wallets exhausted; resource gem offer dismissed",
+            );
         }
         if round.busy == [true, true] {
-            return_to_village(io)?;
-            round.draining = false;
-            io.step("Walls / both currencies require a busy builder");
-            return Ok(());
+            return finish_round(io, round, "Walls / both currencies require a busy builder");
         }
         let mut f = open(io)?;
         // Search the visible entries first. Only search above the opening
@@ -525,10 +549,11 @@ pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()>
                     break;
                 }
                 PageSelection::MissingHammer => {
-                    return_to_village(io)?;
-                    round.draining = false;
-                    io.step("Walls / eligible currency button unreadable; wall round deferred");
-                    return Ok(());
+                    return finish_round(
+                        io,
+                        round,
+                        "Walls / eligible currency button unreadable; wall round deferred",
+                    );
                 }
                 PageSelection::NoEligibleRow => {}
             }
@@ -546,14 +571,15 @@ pub fn run(io: &mut impl HomeIo, threshold: u8, round: &mut Round) -> Result<()>
                     continue;
                 }
             }
-            return_to_village(io)?;
-            round.draining = false;
-            io.step(if round.busy.contains(&true) {
-                "Walls / all affordable offers require a busy builder"
-            } else {
-                "Walls / no affordable eligible Wall in the Build list"
-            });
-            return Ok(());
+            return finish_round(
+                io,
+                round,
+                if round.busy.contains(&true) {
+                    "Walls / all affordable offers require a busy builder"
+                } else {
+                    "Walls / no affordable eligible Wall in the Build list"
+                },
+            );
         }
         ensure!(attempted, "could not verify the end of the Build list");
     }

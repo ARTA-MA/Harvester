@@ -84,7 +84,7 @@ pub(super) fn save(r: &Recording, end: u64, reason: String, mut cfg: Config) -> 
             frame_count > 0,
             "No game frames were available before the failure"
         );
-        overlay::panels(dir, history, &events, start, end)?;
+        overlay::panels(dir, &r.fonts, history, &events, start, end)?;
         overlay::subtitles(dir, &events, &gaps, start, end, &reason)?;
         encode(&r.ffmpeg, dir, start, end, first_ms, &gaps)
     })();

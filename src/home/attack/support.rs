@@ -149,17 +149,21 @@ fn hits(frame: &Frame, png: &'static [u8], region: Region, threshold: f64) -> Ve
 }
 
 fn hero_slots(frame: &Frame) -> Vec<Slot> {
-    // Every hero portrait has a black level badge in its lower-left corner.
-    // Purple scenery remains visible through the empty deployment slots.
+    // A Hero Potion turns the black level badge magenta. Its green channel
+    // stays dark throughout the glow, and the surrounding card rim is bluer.
     let top = frame.height * 86 / 100;
-    let dark: Vec<u8> = frame.bgr[top * frame.width * 3..]
+    let badge_mask: Vec<u8> = frame.bgr[top * frame.width * 3..]
         .as_chunks::<3>()
         .0
         .iter()
-        .map(|p| u8::from(*p.iter().max().unwrap() < 60))
+        .map(|&[b, g, r]| {
+            let dark = b.max(g).max(r) < 60;
+            let boosted = g < 40 && b.min(r).saturating_sub(g) > 15 && b.saturating_sub(r) < 35;
+            u8::from(dark || boosted)
+        })
         .collect();
     let mut slots = Vec::new();
-    for badge in crate::imaging::components(&dark, frame.width, frame.height - top) {
+    for badge in crate::imaging::components(&badge_mask, frame.width, frame.height - top) {
         let h = badge.height as f64;
         let size = h / frame.height as f64;
         let aspect = badge.width as f64 / h;
@@ -337,12 +341,45 @@ struct Spell {
     initial: usize,
     remaining: usize,
     pending_target: Option<usize>,
+    selected_during_pan: bool,
+}
+
+impl Spell {
+    fn accounts_for_pan_cast(self, observed: usize, card_confirmed: bool) -> bool {
+        self.selected_during_pan
+            && self.pending_target.is_none()
+            && observed.checked_add(1) == Some(self.remaining)
+            && card_confirmed
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Roster {
     units: Option<Vec<Unit>>,
     spells: Option<Vec<Spell>>,
+}
+
+impl Roster {
+    pub(super) fn before_camera_drag(
+        &mut self,
+        io: &mut impl HomeIo,
+        frame: &Frame,
+    ) -> Result<bool> {
+        for spell in self.spells.iter_mut().flatten() {
+            if spell.remaining > 0
+                && spell.remaining < spell.initial
+                && let Some((count, true)) = spell_count(io, frame, spell.slot)?
+            {
+                // An unconfirmed drag may be retried. Never extend the allowance
+                // from an unverified count or charge it to a different card.
+                if count == spell.remaining {
+                    spell.selected_during_pan = true;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn battle_frame(io: &mut impl HomeIo, session: &AttackSession) -> Result<Option<Frame>> {
@@ -399,6 +436,7 @@ pub(super) fn prepare(
                 initial,
                 remaining: initial,
                 pending_target: None,
+                selected_during_pan: false,
             });
         }
         session.support.spells = Some(spells);
@@ -508,7 +546,7 @@ pub(super) fn deploy_units(
                 );
             }
             session.support.units.as_mut().unwrap()[i].stage = Stage::PlacementSent;
-            io.drops(&[points[spread(i, count, points.len())]])?;
+            io.tap(points[spread(i, count, points.len())])?;
             let Some(next) =
                 observe_support(io, session, Duration::from_millis(700), |f| unit.placed(f))?
             else {
@@ -781,32 +819,62 @@ pub(super) fn cast_totems(
         io.step("Around the Base / select Totem Spell stack");
         let (mut before, selected) =
             spell_count(io, &frame, spell.slot)?.context("Cannot verify the Totem Spell count")?;
+        let pan_cast = spell.accounts_for_pan_cast(
+            before,
+            if before == 0 {
+                spell.slot.faded(&frame)
+            } else {
+                selected
+            },
+        );
         ensure!(
             before <= spell.remaining
-                && before >= spell.pending_target.unwrap_or(spell.remaining)
+                && (pan_cast || before >= spell.pending_target.unwrap_or(spell.remaining))
                 && before >= expected
                 && before - expected <= share(spell),
             "Totem Spell count changed outside its deployment batch"
         );
-        session.support.spells.as_mut().unwrap()[i].remaining = before;
+        if pan_cast {
+            io.wait(Duration::from_millis(60))?;
+            let Some(check) = battle_frame(io, session)? else {
+                return Ok(None);
+            };
+            ensure!(
+                spell_count(io, &check, spell.slot)? == Some((before, selected))
+                    && (before > 0 || spell.slot.faded(&check)),
+                "Totem Spell count after the camera pan was not confirmed"
+            );
+            frame = check;
+        }
+        if before > 0 {
+            ensure!(
+                vision::find(
+                    &frame,
+                    TOTEM,
+                    [
+                        (spell.slot.center[0] - spell.slot.width * 0.84).max(0.),
+                        (spell.slot.center[1] - spell.slot.height * 0.55).max(0.),
+                        (spell.slot.center[0] + spell.slot.width * 0.84).min(1.),
+                        (spell.slot.center[1] + spell.slot.height * 0.55).min(1.)
+                    ],
+                    0.86
+                )
+                .is_some(),
+                "The saved slot no longer contains a Totem Spell"
+            );
+        }
+        if pan_cast {
+            io.progress(format!(
+                "Around the Base / confirmed one Totem spent during the pan ({before} remaining)"
+            ));
+        }
+        let state = &mut session.support.spells.as_mut().unwrap()[i];
+        state.remaining = before;
+        state.selected_during_pan = false;
         if before == expected {
+            state.pending_target = None;
             continue;
         }
-        ensure!(
-            vision::find(
-                &frame,
-                TOTEM,
-                [
-                    (spell.slot.center[0] - spell.slot.width * 0.84).max(0.),
-                    (spell.slot.center[1] - spell.slot.height * 0.55).max(0.),
-                    (spell.slot.center[0] + spell.slot.width * 0.84).min(1.),
-                    (spell.slot.center[1] + spell.slot.height * 0.55).min(1.)
-                ],
-                0.86
-            )
-            .is_some(),
-            "The saved slot no longer contains a Totem Spell"
-        );
         // In a full wave the previously used stack is empty. The first
         // count readback can confirm both the new selection and its casts.
         let combined = matches!(wave, SpellWave::All) && spell.pending_target.is_none();
@@ -835,17 +903,13 @@ pub(super) fn cast_totems(
 
             let outstanding = before - expected;
             let batch = io.deployment_batch(outstanding);
-            let start = Instant::now();
             let drops: Vec<_> = (0..batch)
                 .map(|j| points[spread(stack_end - outstanding + j, total, points.len())])
                 .collect();
             session.support.spells.as_mut().unwrap()[i].pending_target = Some(before - batch);
-            if session.separate_contacts {
-                io.sequential_drops(&drops)?;
-            } else {
-                io.drops(&drops)?;
-            }
-            let queued = start.elapsed();
+            let start = Instant::now();
+            io.drops(&drops, session.drop_mode)?;
+            let dispatch_time = start.elapsed();
             let Some((after, next)) =
                 super::burst_balance(io, session, before, expected, batch, |io, f| {
                     if expected == 0 && spell.slot.faded(f) {
@@ -864,8 +928,11 @@ pub(super) fn cast_totems(
             );
             retried = after == before;
             needs_selection = retried;
-            session.separate_contacts |= after > before - batch;
-            io.progress(format!("Around the Base / Totem Spell stack {before} to {after} ({batch} taps queued in {:.1} ms)", queued.as_secs_f64()*1000.));
+            session.drop_mode.reconcile(batch, before - after);
+            io.progress(format!(
+                "Around the Base / Totem Spell stack {before} to {after} ({batch} taps submitted in {:.1} ms)",
+                dispatch_time.as_secs_f64() * 1000.
+            ));
             let state = &mut session.support.spells.as_mut().unwrap()[i];
             state.remaining = after;
             state.pending_target = None;
@@ -891,6 +958,38 @@ mod tests {
         }
         f
     }
+    #[test]
+    fn a_pan_can_account_for_only_one_cast_from_the_confirmed_card() {
+        let spell = Spell {
+            slot: Slot {
+                center: [0.57, 0.92],
+                width: 0.06,
+                height: 0.14,
+            },
+            initial: 11,
+            remaining: 5,
+            pending_target: None,
+            selected_during_pan: true,
+        };
+        assert!(spell.accounts_for_pan_cast(4, true));
+        assert!(!spell.accounts_for_pan_cast(3, true));
+        assert!(!spell.accounts_for_pan_cast(4, false));
+        assert!(
+            !Spell {
+                selected_during_pan: false,
+                ..spell
+            }
+            .accounts_for_pan_cast(4, true)
+        );
+        assert!(
+            !Spell {
+                pending_target: Some(2),
+                ..spell
+            }
+            .accounts_for_pan_cast(4, true)
+        );
+    }
+
     #[test]
     fn icy_scenery_in_empty_slots_does_not_create_a_fifth_hero() {
         for name in ["icy-scout-162118", "icy-scout-916834"] {

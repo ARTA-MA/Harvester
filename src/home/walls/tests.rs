@@ -20,6 +20,7 @@ use Screen::*;
 struct Replay {
     screen: Screen,
     frames: Vec<Frame>,
+    arrival_frames: std::collections::VecDeque<Frame>,
     ocr: OcrEngine,
     after_confirm: Screen,
     refused_once: Option<Resource>,
@@ -32,6 +33,7 @@ struct Replay {
     confirms: u32,
     shortage_dismissals: u32,
     drags: u32,
+    zooms: Vec<i16>,
 }
 fn private_wall_fixture(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -68,6 +70,7 @@ impl Replay {
         Ok(Self {
             screen: Home,
             frames,
+            arrival_frames: Default::default(),
             ocr: OcrEngine::new(Backend::Cpu)?,
             after_confirm: Paid,
             refused_once: None,
@@ -80,11 +83,15 @@ impl Replay {
             confirms: 0,
             shortage_dismissals: 0,
             drags: 0,
+            zooms: Vec::new(),
         })
     }
 }
 impl HomeIo for Replay {
     fn frame(&mut self) -> Result<Frame> {
+        if let Some(frame) = self.arrival_frames.pop_front() {
+            return Ok(frame);
+        }
         let index = match self.screen {
             Paid => WallRow as usize,
             Shortage => 7,
@@ -176,8 +183,14 @@ impl HomeIo for Replay {
         }
         Ok(())
     }
-    fn zoom(&mut self, _: [f64; 2], _: i16) -> Result<()> {
-        bail!("unexpected zoom")
+    fn zoom(&mut self, _: [f64; 2], notches: i16) -> Result<()> {
+        ensure!(
+            self.screen == Home && notches < 0,
+            "unexpected zoom {notches} on screen {}",
+            self.screen as usize
+        );
+        self.zooms.push(notches);
+        Ok(())
     }
     fn wait(&mut self, _: Duration) -> Result<()> {
         Ok(())
@@ -402,6 +415,7 @@ fn starting_on_a_visible_wall_attempts_it_before_scrolling() -> Result<()> {
     run(&mut io, 1, &mut round)?;
     assert_eq!(io.confirms, 2);
     assert_eq!(round.completed(), 0);
+    assert_eq!(io.zooms, vec![-12]);
     Ok(())
 }
 
@@ -490,16 +504,34 @@ fn interrupted_refusal_switches_wallet_and_finishes_all_affordable_walls() -> Re
     Ok(())
 }
 
-#[test]
-fn recorded_transparent_storage_bars_cross_the_configured_trigger() -> Result<()> {
+fn with_translucent_storage(mut frame: Frame) -> Result<Frame> {
     let crop = Frame::load(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/walls/translucent-storage.png"),
     )?;
-    let mut frame = Frame::solid(1920, 1080, [0; 3]);
     for (y, row) in crop.bgr.chunks_exact(crop.width * 3).enumerate() {
-        let i = (y * 1920 + 1500) * 3;
+        let i = (y * frame.width + 1500) * 3;
         frame.bgr[i..i + row.len()].copy_from_slice(row);
     }
+    Ok(frame)
+}
+
+#[test]
+fn returning_village_waits_for_storage_before_checking_the_wall_trigger() -> Result<()> {
+    let mut io = Replay::new()?;
+    let ready = with_translucent_storage(io.frames[Home as usize].clone())?;
+    let clouds = Frame::solid(ready.width, ready.height, [105; 3]);
+    io.arrival_frames = [clouds.clone(), clouds, ready].into();
+    let mut round = Round::default();
+    run(&mut io, 75, &mut round)?;
+    assert!(io.arrival_frames.is_empty());
+    assert_eq!(io.build_opens, 0);
+    assert!(!round.active());
+    Ok(())
+}
+
+#[test]
+fn recorded_transparent_storage_bars_cross_the_configured_trigger() -> Result<()> {
+    let frame = with_translucent_storage(Frame::solid(1920, 1080, [0; 3]))?;
     let fill = screen::storage_fill(&frame)?;
     assert!(
         (25..=29).contains(&fill[0]) && (26..=30).contains(&fill[1]),
@@ -542,5 +574,40 @@ fn recorded_gold_debit_keeps_both_wallets_readable_over_translucent_scenery() ->
         [27_304_775, 25_275_000]
     );
     assert_eq!(screen::balances(&mut io, &after)?, [24_304_775, 25_275_000]);
+    Ok(())
+}
+
+#[test]
+fn recorded_gold_counters_keep_their_leading_digits_across_wall_debits() -> Result<()> {
+    let bars = Frame::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/walls/wall-gold-debits.png"),
+    )?;
+    // Each replay contributes its gold bar before and after Confirm, at the
+    // original window scale. Run the same full-window normalization as capture.
+    let strip_bytes = 88 * bars.width * 3;
+    let windows = [[1920, 1080], [1934, 1094], [1934, 1094]];
+    assert_eq!(bars.bgr.len(), windows.len() * 2 * strip_bytes);
+    let mut io = Replay::new()?;
+    let mut readings = Vec::new();
+    for (pair, [width, height]) in bars.bgr.chunks_exact(2 * strip_bytes).zip(windows) {
+        for strip in pair.chunks_exact(strip_bytes) {
+            let mut frame = Frame::solid(width, height, [0; 3]);
+            for (y, row) in strip.chunks_exact(bars.width * 3).enumerate() {
+                let start = ((4 + y) * width + 1032) * 3;
+                frame.bgr[start..start + row.len()].copy_from_slice(row);
+            }
+            readings.push(screen::balance(
+                &mut io,
+                &frame.normalize(),
+                Resource::Gold,
+            )?);
+        }
+    }
+    assert_eq!(
+        readings,
+        [
+            17_163_865, 9_163_865, 25_335_533, 17_335_533, 29_000_000, 21_000_000
+        ]
+    );
     Ok(())
 }

@@ -1,5 +1,5 @@
 use super::{
-    HomeIo,
+    DropMode, HomeIo,
     vision::{self, Hit},
 };
 use crate::imaging::{self, Frame};
@@ -15,6 +15,7 @@ mod support;
 mod tests;
 mod troops;
 pub(crate) use around::deploy_around_and_return;
+pub(crate) use opponent::OpponentMismatch;
 
 #[cfg(test)]
 fn fixture_crop(name: &str, left: usize, top: usize) -> Frame {
@@ -71,8 +72,44 @@ pub fn scout_visible(f: &Frame) -> bool {
     next_button(f).is_some() && imaging::loot_boxes(f).is_some()
 }
 
-pub(crate) fn next_button(frame: &Frame) -> Option<Point> {
-    button(frame, NEXT, LOWER_RIGHT).map(|hit| hit.center)
+#[derive(Clone, Copy)]
+pub(crate) struct NextButton {
+    pub label: Point,
+    pub body: Point,
+}
+
+pub(crate) fn next_button(frame: &Frame) -> Option<NextButton> {
+    let hit = button(frame, NEXT, LOWER_RIGHT)?;
+    // The label moves with the button. The clear orange patch between the
+    // magnifier and price also accepts a press when the label ignores retries.
+    let at = |dx: f64, dy: f64| {
+        [
+            hit.center[0] + dx * hit.size[0],
+            hit.center[1] + dy * hit.size[1],
+        ]
+    };
+    let orange = |p: Point| {
+        if !p.iter().all(|v| (0.0..1.0).contains(v)) {
+            return false;
+        }
+        let x = (p[0] * frame.width as f64) as usize;
+        let y = (p[1] * frame.height as f64) as usize;
+        let i = (y * frame.width + x) * 3;
+        let [b, g, r] = [frame.bgr[i], frame.bgr[i + 1], frame.bgr[i + 2]];
+        r > 160 && r.saturating_sub(g) > 25 && g.saturating_sub(b) > 30
+    };
+    let body = if [-0.58, -0.50]
+        .into_iter()
+        .all(|dx| [0.63, 0.79].into_iter().all(|dy| orange(at(dx, dy))))
+    {
+        at(-0.54, 0.71)
+    } else {
+        hit.center
+    };
+    Some(NextButton {
+        label: hit.center,
+        body,
+    })
 }
 fn battle_hud(f: &Frame) -> bool {
     [END_GPG, SURRENDER, END]
@@ -164,20 +201,29 @@ enum MatchScreen {
     Opponent,
 }
 
+impl MatchScreen {
+    fn same_button(self, other: Self) -> Option<Point> {
+        match (self, other) {
+            (Self::Home(at), Self::Home(before))
+            | (Self::Find(at), Self::Find(before))
+            | (Self::Attack(at), Self::Attack(before))
+                if (0..2).all(|i| (at[i] - before[i]).abs() <= 0.004) =>
+            {
+                Some(at)
+            }
+            _ => None,
+        }
+    }
+}
+
 fn settled_screen(
     current: Option<MatchScreen>,
     previous: &mut Option<MatchScreen>,
 ) -> Option<MatchScreen> {
     let last = std::mem::replace(previous, current);
-    match (current?, last) {
-        (MatchScreen::Find(at), Some(MatchScreen::Find(before)))
-        | (MatchScreen::Attack(at), Some(MatchScreen::Attack(before)))
-            if (at[0] - before[0]).abs() <= 0.004 && (at[1] - before[1]).abs() <= 0.004 =>
-        {
-            current
-        }
-        (MatchScreen::Opponent | MatchScreen::Home(_), _) => current,
-        _ => None,
+    match current? {
+        MatchScreen::Opponent | MatchScreen::Home(_) => current,
+        screen => screen.same_button(last?).map(|_| screen),
     }
 }
 
@@ -242,18 +288,27 @@ pub fn matchmake(io: &mut impl HomeIo) -> Result<()> {
             2 => "Auto Attack / Find a Match",
             _ => "Auto Attack / confirm Attack!",
         });
-        io.tap(point)?;
+        let touched = io.tap_match_button(point, true)?;
+        let sent = Instant::now();
+        let mut retried = false;
         screen = until(
             io,
             Duration::from_secs(seconds),
-            |_, f| {
-                let next = matchmaking_screen(f).filter(|s| match s {
+            |io, f| {
+                let next = settled_screen(matchmaking_screen(f), &mut previous);
+                if !retried
+                    && sent.elapsed() >= Duration::from_millis(2500)
+                    && let Some(at) = next.and_then(|current| current.same_button(screen))
+                {
+                    io.tap_match_button(at, !touched)?;
+                    retried = true;
+                }
+                Ok(next.filter(|s| match s {
                     MatchScreen::Home(_) => false,
                     MatchScreen::Find(_) => stage == 1,
                     MatchScreen::Attack(_) => stage != 3,
                     MatchScreen::Opponent => true,
-                });
-                Ok(settled_screen(next, &mut previous))
+                }))
             },
             error,
         )?;
@@ -320,7 +375,7 @@ pub struct AttackSession {
     around: around::Around,
     support: support::Roster,
     deployment_started: Option<Instant>,
-    separate_contacts: bool,
+    drop_mode: DropMode,
     single_edge: Option<camera::Deployment>,
 }
 
@@ -346,6 +401,16 @@ impl AttackSession {
 
     pub(crate) fn same_scout(&self, frame: &Frame) -> bool {
         scout_visible(frame) && self.verify_opponent(frame).is_ok()
+    }
+
+    pub(crate) fn can_requalify_scout(&self, frame: &Frame) -> bool {
+        self.opponent.is_some()
+            && self.deployment_started.is_none()
+            && !self.accepted
+            && self.pending.is_none()
+            && !self.returning
+            && battle_hud(frame)
+            && scout_visible(frame)
     }
 
     pub(crate) fn results_visible(&self, frame: &Frame) -> bool {

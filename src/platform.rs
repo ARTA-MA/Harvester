@@ -32,8 +32,10 @@ pub use cancel::ConsoleCancel;
 pub use input::dispatch_held_tap as dispatch_next;
 pub use input::{
     WindowGesture, dispatch_gesture, dispatch_held_tap, enable_per_monitor_dpi, foreground_tap,
-    frame_anchor, game_focused, gesture_target, touch_drag, touch_frame, wait_for_game_click,
+    foreground_touch_tap, frame_anchor, game_focused, gesture_target, touch_drag, touch_frame,
+    wait_for_game_click,
 };
+pub(crate) use input::{foreground_input_available, foreground_mouse_tap};
 pub mod desktop;
 pub mod fixture;
 pub use desktop::VirtualDesktop;

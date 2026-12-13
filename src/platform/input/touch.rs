@@ -1,4 +1,4 @@
-use super::{DpiContext, foreground_at, game_focused, gesture_target};
+use super::{DpiContext, foreground_at, foreground_input_available, gesture_target};
 use crate::platform::{GameWindow, window_rect};
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -61,7 +61,7 @@ fn deliver(
         !points.is_empty() && points.len() <= 256,
         "Invalid touch frame size"
     );
-    if !game_focused(game) {
+    if !foreground_input_available(game) {
         return Ok(false);
     }
     let _dpi = DpiContext::enter(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
@@ -75,8 +75,11 @@ fn deliver(
     }
     let mut contacts = Vec::with_capacity(points.len());
     for (i, &point) in points.iter().enumerate() {
-        gesture_target(game, size, point)?;
+        let receiver = gesture_target(game, size, point)?;
         let (x, y) = (left + point[0], top + point[1]);
+        if i == 0 && active() {
+            super::mouse::focus_render_child(game, receiver, [x, y]);
+        }
         contacts.push(POINTER_TOUCH_INFO {
             pointerInfo: POINTER_INFO {
                 pointerType: PT_TOUCH,

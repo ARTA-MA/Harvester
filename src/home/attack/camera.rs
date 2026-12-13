@@ -168,7 +168,11 @@ fn boundary_ridges(frame: &Frame, survey: bool) -> Vec<Ridge> {
                         {
                             return None;
                         }
-                        Some([x as f64 / w as f64, y as f64 / h as f64])
+                        let point = [x as f64 / w as f64, y as f64 / h as f64];
+                        if slope > 0. && direction > 0 && perimeter::shoreline_water(frame, point) {
+                            return None;
+                        }
+                        Some(point)
                     })
                     .collect();
                 if points.len() < if survey { 7 } else { 13 } {
@@ -397,7 +401,7 @@ fn camera_change(io: &mut impl HomeIo, before: &Frame, motion: Motion) -> Result
     let mut previous = None;
     let mut directional = false;
     let mut stationary = 0;
-    for attempt in 1..=9 {
+    for attempt in 1..=18 {
         io.wait(Duration::from_millis(150))?;
         let frame = io.frame()?;
         if !battle_hud(&frame) {
@@ -420,7 +424,10 @@ fn camera_change(io: &mut impl HomeIo, before: &Frame, motion: Motion) -> Result
             stationary = 0;
             directional = moved(&before, &now, motion);
         }
-        if attempt == 9 {
+        if attempt >= 9 && stationary >= 3 {
+            return Ok(CameraChange::Stationary(frame));
+        }
+        if attempt == 18 {
             if stationary >= 2 {
                 return Ok(CameraChange::Stationary(frame));
             }

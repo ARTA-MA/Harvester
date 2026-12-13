@@ -11,7 +11,7 @@ use windows_sys::Win32::{
             GetWindowDpiAwarenessContext, SetProcessDpiAwarenessContext,
             SetThreadDpiAwarenessContext,
         },
-        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MENU},
         WindowsAndMessaging::{
             GetClientRect, GetForegroundWindow, GetPhysicalCursorPos, IsChild, IsIconic,
             IsWindowVisible, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -22,7 +22,8 @@ use windows_sys::Win32::{
 
 mod gesture;
 mod mouse;
-pub use mouse::foreground_tap;
+pub(crate) use mouse::foreground_mouse_tap;
+pub use mouse::{foreground_tap, foreground_touch_tap};
 mod touch;
 pub use gesture::{WindowGesture, dispatch_gesture, frame_anchor, game_focused, gesture_target};
 pub use touch::{touch_drag, touch_frame};
@@ -87,6 +88,12 @@ fn foreground_at(root: HWND, [x, y]: [i32; 2]) -> bool {
             && belongs_to(root, GetForegroundWindow())
             && belongs_to(root, WindowFromPoint(POINT { x, y }))
     }
+}
+
+// Alt can be down before the Windows task switcher takes the foreground.
+// During that interval the game can still receive window-targeted messages.
+pub(crate) fn foreground_input_available(game: GameWindow) -> bool {
+    game_focused(game) && unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } >= 0
 }
 
 // Let a user's click finish before inspecting or acting on the selected game.
@@ -155,7 +162,13 @@ pub fn dispatch_held_tap(
         return Ok(false);
     }
     let lp = ((y as u32) << 16 | x as u32) as isize;
+    let hover = ((y as u32) << 16 | (x.saturating_sub(2) as u32)) as isize;
     let receiver = GameWindow::from_hwnd(target).context("Game input surface closed")?;
+    // Nudge the pointer across the target before pressing so background emulators
+    // refresh hover state even after a focus switch or repeated clicks at one point.
+    if hover != lp {
+        post_mouse(target, WM_MOUSEMOVE, 0, hover)?;
+    }
     post_mouse(target, WM_MOUSEMOVE, 0, lp)?;
     post_mouse(target, WM_LBUTTONDOWN, 1, lp)?;
     // Let the guest sample the pressed state. A down and up queued together

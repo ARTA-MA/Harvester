@@ -1,4 +1,4 @@
-use super::motion::Motion;
+use super::{motion::Motion, paint::Fonts};
 use anyhow::{Result, ensure};
 use harvester::{
     config::{AttackType, Config},
@@ -153,10 +153,10 @@ pub struct Dashboard {
     worker: Option<Worker>,
 }
 impl Dashboard {
-    pub fn new(cfg: Config, path: PathBuf) -> Self {
+    pub fn new(cfg: Config, path: PathBuf, fonts: Fonts) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
-            recorder: Default::default(),
+            recorder: super::replay::Recorder::new(fonts),
             has_replays: super::replay::Recorder::folder(&path).is_dir(),
             statistics: Statistics::default(),
             stats_error: None,

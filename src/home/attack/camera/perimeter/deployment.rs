@@ -62,9 +62,8 @@ impl ScoutedHalf {
     }
 }
 
-// A short drag can coast farther than its input distance. Use the last
-// measured displacement per axis to avoid oscillating across the scout view.
-fn return_drag(shift: Point, last_motion: Option<(Point, Point)>) -> Point {
+// Use the measured displacement per axis to avoid overshooting the scouted view.
+fn return_travel(shift: Point, last_motion: Option<(Point, Point)>) -> Point {
     std::array::from_fn(|axis| {
         let scale = last_motion.map_or(1., |(travel, movement)| {
             if movement[axis].abs() > 0.018 && movement[axis] * travel[axis] > 0. {
@@ -115,12 +114,13 @@ impl BattleMap {
             })
     }
 
-    pub(in crate::home::attack) fn position(
+    pub(in crate::home::attack) fn position<I: HomeIo>(
         &mut self,
-        io: &mut impl HomeIo,
+        io: &mut I,
         half: Half,
         mut frame: Frame,
         requests: &[(usize, bool)],
+        mut before_drag: impl FnMut(&mut I, &Frame) -> Result<bool>,
     ) -> Result<Frame> {
         ensure!(
             battle_hud(&frame),
@@ -131,7 +131,7 @@ impl BattleMap {
         }
         let mut offset = self.locate(&thumbnail(&frame), half)?;
         let mut stopped = false;
-        let mut drags = 0;
+        let mut pans = 0;
         let mut last_motion = None;
         loop {
             let (target, other) = self.views(half);
@@ -148,31 +148,49 @@ impl BattleMap {
             }
             let near_anchor = shift[0].abs() <= 1. / target.camera.image.width as f64
                 && shift[1].abs() <= 1. / target.camera.image.height as f64;
-            if stopped || near_anchor || drags == 4 {
-                // Inertia can keep the map moving around the requested view.
-                // At the drag limit, use the same verified partial-route check
-                // as a stationary endpoint before sending another deployment.
+            if stopped || near_anchor || pans == 4 {
+                // A camera limit can leave only part of the scouted route visible.
                 let other_shift = other.shift(offset);
                 ensure!(
                     near_anchor || shift[0].hypot(shift[1]) <= other_shift[0].hypot(other_shift[1]),
                     "Camera stopped short of the scouted {half:?} view (view displacement {shift:?})"
                 );
                 for route in routes {
-                    route.visible_points(shift)?;
+                    route.visible_points(&frame, shift)?;
                 }
                 return Ok(frame);
             }
-            let travel = return_drag(shift, last_motion);
-            let (next, image, next_offset) =
-                settled_pan(io, half, travel, offset, |now| self.locate(now, half))?;
-            let movement = [next_offset[0] - offset[0], next_offset[1] - offset[1]];
-            stopped = movement[0].abs() + movement[1].abs() <= 0.018;
-            last_motion = Some((travel, movement));
-            drags += 1;
+            let travel = return_travel(shift, last_motion);
+            io.step(half.pan_step());
+            let from = if before_drag(io, &frame)? {
+                // Prefer the resource HUD when a Totem is armed. A tap at
+                // the origin of an interrupted field drag can cast a spell.
+                vision::find(
+                    &frame,
+                    include_bytes!("../../../../../assets/home/walls/hud-gold.png"),
+                    [0.92, 0., 1., 0.105],
+                    0.87,
+                )
+                .map(|hit| hit.center)
+                .filter(|p| (0..2).all(|a| (0.005..0.995).contains(&(p[a] + travel[a]))))
+            } else {
+                None
+            }
+            .unwrap_or([0.5, 0.46]);
+            io.drag(
+                from,
+                [from[0] + travel[0], from[1] + travel[1]],
+                Duration::from_millis(120),
+            )?;
+            let (next, image, next_offset) = settled_view(io, None, |now| self.locate(now, half))?;
+            let movement = pan_movement(offset, next_offset, travel)?;
             self.last_pan = Some(CameraView {
                 image,
                 offset: next_offset,
             });
+            stopped = movement[0].abs() + movement[1].abs() <= 0.018;
+            last_motion = Some((travel, movement));
+            pans += 1;
             frame = next;
             offset = next_offset;
         }
@@ -188,7 +206,7 @@ impl BattleMap {
         let (view, _) = self.views(half);
         let offset = self.locate(&thumbnail(frame), half)?;
         view.route(count, inward)?
-            .visible_points(view.shift(offset))
+            .visible_points(frame, view.shift(offset))
     }
 }
 
@@ -205,11 +223,8 @@ impl Route {
             .filter(|p| clear_of_hud(*p))
     }
 
-    fn visible_points(&self, offset: Point) -> Result<Vec<Point>> {
-        let visible: Vec<_> = self.on_screen(offset).collect();
-        if visible.len() == self.points.len() {
-            return Ok(visible);
-        }
+    fn visible_points(&self, frame: &Frame, offset: Point) -> Result<Vec<Point>> {
+        let mut visible: Vec<_> = self.on_screen(offset).collect();
         // Preserve enough of the original scouted half to distribute the wave.
         // Reuse only those verified sites that project clear of the HUD.
         ensure!(
@@ -218,6 +233,16 @@ impl Route {
             visible.len(),
             self.points.len()
         );
+        if !self.inward {
+            visible.retain(|&p| !shoreline_water(frame, p));
+            ensure!(
+                !visible.is_empty(),
+                "All visible scouted sites are in the water"
+            );
+        }
+        if visible.len() == self.points.len() {
+            return Ok(visible);
+        }
         Ok((0..self.points.len())
             .map(|i| visible[i * visible.len() / self.points.len()])
             .collect())
@@ -229,15 +254,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn projected_troop_sites_on_the_recorded_shore_use_remaining_land() -> Result<()> {
+        let frame = crate::home::attack::fixture_crop("classic-shore", 45, 275);
+        let point = |x, y| [x / 1920., y / 1080.];
+        let land = point(303., 371.);
+        let water = [point(63., 413.), point(279., 583.)];
+        let mut route = Route {
+            inward: false,
+            points: vec![water[0], land, water[1]],
+        };
+        assert_eq!(route.visible_points(&frame, [0.; 2])?, [land; 3]);
+        route.points = water.to_vec();
+        assert!(route.visible_points(&frame, [0.; 2]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn return_pan_accounts_for_recorded_vertical_overshoot() {
         // Replay 1796297300745 sent a 120px upward drag on a 1080px view,
         // then needed 105px in the opposite direction. Repeating the full
         // correction bounced between the same two displacements.
         let initial_shift = [0., 120. / 1080.];
-        let first = return_drag(initial_shift, None);
+        let first = return_travel(initial_shift, None);
         let remaining = [0., -105. / 1080.];
         let movement = [0., remaining[1] - initial_shift[1]];
-        let second = return_drag(remaining, Some((first, movement)));
+        let second = return_travel(remaining, Some((first, movement)));
         assert_eq!(second[0], 0.);
         assert!((second[1] * 1080. - 56.).abs() < 0.01);
         let measured_gain = movement[1] / first[1];

@@ -1,3 +1,79 @@
+# Harvester 1.9.9
+
+Released December 13, 2026 for Windows 11 x64. [Download the release](https://github.com/ARTA-MA/Harvester/releases/tag/v1.9.9) · [Compare the source](https://github.com/ARTA-MA/Harvester/compare/v1.9.5...v1.9.9)
+
+This cumulative update covers the changes since [1.9.5](https://github.com/ARTA-MA/Harvester/releases/tag/v1.9.5). There were no published tags for 1.9.6, 1.9.7 or 1.9.8. Your existing settings still work. **Check your attack delay after upgrading** because the same value can produce faster placements.
+
+## Attack speed and missed placements
+
+Both Single Edge and Around the Base use **Settings → Attack speed (click delay)**. The setting still accepts 0–5,000 ms and defaults to 0.
+
+| Setting | 1.9.5 | 1.9.9 |
+| --- | --- | --- |
+| 0 ms | Enforced a 14 ms minimum gap around separate placement contacts. | Removes that fixed wait for troops and Totems. Uncovered foreground targets can receive simultaneous touch contacts. Other targets can receive quick individual taps. |
+| 1–5,000 ms | Started measuring the delay after the previous press finished. | Measures from the start of one click to the start of the next. Delivery and verification count toward the interval, including across batches. |
+
+With a 250 ms interval, if delivery and verification take 85 ms, the remaining wait is 165 ms. If they take 400 ms, there is no extra wait. Checking the screen, selecting a card and moving the camera still take time.
+
+- Harvester reads the remaining stack after each burst or individual paced drop. If a burst of ten spends six, it retries the four outstanding placements. A partial burst switches subsequent drops to individual taps. A burst that spends nothing, or individual taps that still miss, can trigger held presses.
+- When a troop count stays unchanged, Harvester advances to other verified sites. It stops with the stack count and site count if the route continues to fail. Around the Base keeps the full route available when resuming partway through a wave and preserves the allocation for each half.
+- Activity shows how many taps Harvester submitted, how long submission took and how the stack changed. Use the before and after counts to tell how many placements the game accepted.
+
+## Matchmaking, Next and Alt+Tab
+
+- **Battle**, **Find a Match** and **Attack!** can use Windows touch when the game is in front and the button is uncovered. If the same button remains in place after 2.5 seconds, Harvester can retry it once. A touch attempt can be followed by a mouse click.
+- **Next** now has two target points. A foreground mouse click uses a verified orange patch on the button, falling back to the label. Touch and window-directed clicks use the label. Harvester checks focus immediately before each attempt and can switch to touch or window input if the game ignores a click.
+- With Alt held, clicks and camera drags go to the selected game window. After Alt+Tab, Harvester can restore focus to the game surface when the Play Games host has focus. It checks for manual pointer input and restores the cursor only if the game still has focus and the pointer remains at the target. Background taps refresh the hover position and ordinary taps briefly hold the button down.
+- If **Next** disappears while the loot panel stays visible, Harvester resets its reading and waits for confirmation. That disappearance alone does not count as a skip. Activity distinguishes an unconfirmed Next button from a missing panel or unstable loot values. All three use the configured scouting timeout.
+
+## Loot and opponent recognition
+
+- Harvester ranks candidate gold and elixir icons by their position in the Available Loot panel and their vertical alignment. This helps when larger yellow and purple scenery appears below the panel. It clips number crops to the captured frame and discards empty crops.
+- Name matching uses a narrower strip to exclude clan text. It handles small shifts, dim overlays, short or faint lettering over changing scenery and names made of colored symbols or emoji.
+- During an Around the Base scouting pan, the map and the qualifying name must agree on the same settled frame. If the name changes or remains unreadable while scouting controls are still visible, Harvester can discard the survey and check the opponent and loot again once. It restores the previous skip count. This recovery is disabled once deployment starts or a placement is pending. A confirmed skip makes another recheck available.
+
+## Camera, Totems and heroes
+
+- Camera checks now allow up to 18 samples for slow movement to settle, twice the previous limit. Around the Base checks the direction of a pan against the saved terrain and uses the measured movement to adjust the next drag. It sets zoom during scouting and uses drags to return to saved views during deployment.
+- Shoreline detection excludes water from boundary candidates and projected troop and support positions. At least half the planned sites must be visible clear of the game controls. Harvester redistributes placements across the remaining land and stops if every visible site is in the water.
+- If a partially spent Totem is selected, Harvester tries to start the drag on the gold icon to reduce accidental casts. It can account for one cast during the pan only when the same card and count are confirmed again and no cast was pending. Activity reports the remaining count. Unexpected changes still stop deployment.
+- Hero recognition now accepts the magenta level badge shown by a Hero Potion as well as the standard dark badge. A missed hero placement uses a regular tap and a fresh check of the card.
+
+## Wall upgrades
+
+- On return to Home Village, Harvester waits for the storage display or the open Build list before checking the trigger. The image used to recognize a selected wall has been updated.
+- Balance recognition follows the dark outlines around white digits to separate leading digits from reflections and scenery behind translucent storage bars. It tries a cleaned image and checks for agreement between two digit masks before falling back to the original readings.
+- If the balance changes while selecting a wall, Harvester waits 150 ms and checks again if the wall is still selected. A persistent mismatch stops the round and reports both readings. The confirmation price, currency and debit checks from 1.9.5 remain in place.
+- At the end of a spending round, Harvester returns to the village and zooms out before matchmaking. This also applies when builders are busy, the eligible button is unreadable or no affordable wall remains.
+
+## Replays and compatibility
+
+- Instant Replay uses the dashboard’s loaded fonts when drawing Activity panels. Repeated exports now share the same drawing resources, with a regression test comparing six exports against the dashboard image.
+- The default configuration, command-line options, OCR model, ONNX Runtime 1.24.4 DLLs and Rust dependency versions are unchanged. The Cargo package and Windows file, product and manifest versions now identify 1.9.9.
+- Close Harvester and extract the entire ZIP into a new writable folder. Copy `config.json`, `statistics.json` and `replays` from your previous installation to keep settings, totals and clips. If you use a custom config path, keep using it.
+
+## Package comparison and verification
+
+Both Windows archives have 155 entries and record 144 source inputs. Of those inputs, 36 changed. Six files differ inside the ZIPs.
+
+| Files | What changed |
+| --- | --- |
+| `Harvester.exe` | The Windows executable includes the updated behavior and wall selection image. |
+| `README.md`, `CHANGELOG.md` | The ZIP contains the original build-time notes. This page expands them. |
+| `RELEASE_MANIFEST.json`, `SOURCE_IDENTITY.json` | The manifests record the new version, payload hashes and build inputs. |
+| `notices/rust-dependencies.json` | File formatting changed. The parsed inventory contains the same 67 entries. |
+
+| Archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| [1.9.5](https://github.com/ARTA-MA/Harvester/releases/download/v1.9.5/Harvester-1.9.5-windows-x64.zip) | 19,168,464 | `d78b7e879706f25d28ad005b38f07a94f71f96f88a28ede6e53e7b08f9de4402` |
+| [1.9.9](https://github.com/ARTA-MA/Harvester/releases/download/v1.9.9/Harvester-1.9.9-windows-x64.zip) | 19,358,209 | `dffe9752a4d776ae095184195a80404e6da83abe309fc14c4cde392006d58c47` |
+
+- Both archives passed their SHA-256 and payload manifest checks. All 144 inputs in the 1.9.9 source manifest matched the build snapshot. Git can normalize line endings in a checkout.
+- The extracted 1.9.9 executable passed three CPU self-tests. CPU, DirectML and Automatic each read all 48 expected values across 24 labeled images. The package verification report for this ZIP also passed its dashboard, platform and command-line checks.
+- Rust formatting and Clippy passed. The test run with available developer fixtures reported **125 passed and 0 failed**. Two interactive tests were ignored by default. Two tests for a settled pan and a short name in a restored window were excluded because the before and after images were unavailable. Some cases depend on private screenshots.
+
+**Live verification remains open** for [Next staying on the same opponent (#1)](https://github.com/ARTA-MA/Harvester/issues/1) and [a wall round stopping while another wall is affordable (#2)](https://github.com/ARTA-MA/Harvester/issues/2). See [what to capture](https://github.com/ARTA-MA/Harvester/blob/v1.9.9/README.md#known-issues-under-live-verification) if either occurs.
+
 # Harvester 1.9.5
 
 - Scouting waits for the loot and Next button to settle, then verifies them again before skipping. A corrected loot reading on the same opponent preserves the skip count.

@@ -600,7 +600,7 @@ pub fn error_dialog(message: &str) {
 }
 pub fn run(cfg: Config, path: PathBuf) -> Result<()> {
     let fonts = Fonts::new()?;
-    let model = Dashboard::new(cfg, path);
+    let model = Dashboard::new(cfg, path, fonts.clone());
     let cell = Box::new(RefCell::new(Window {
         model,
         fonts,

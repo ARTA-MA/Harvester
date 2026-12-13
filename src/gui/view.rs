@@ -779,7 +779,7 @@ mod tests {
     fn settings_exposes_and_saves_attack_delay_before_window_selection() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("config.json");
-        let mut model = Dashboard::new(Config::default(), file.clone());
+        let mut model = Dashboard::new(Config::default(), file.clone(), crate::gui::Fonts::new()?);
         let view = render(&model);
         assert_eq!(view.hit(330., 373.), Some(Action::Edit(Field::AttackDelay)));
         assert_eq!(view.hit(330., 329.), Some(Action::Progress));
