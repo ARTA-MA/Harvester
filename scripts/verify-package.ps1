@@ -1,10 +1,17 @@
 param([Parameter(Mandatory=$true)][string]$Package, [switch]$Gpu, [string]$ExpectedLabels)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$priorFixtures = $env:HARVESTER_TEST_FIXTURES
+# The test process runs from an empty directory. Resolve a private corpus here,
+# while keeping the independent comparison labels pinned to the checkout.
+$fixtures = if ($priorFixtures) {
+    (Resolve-Path -LiteralPath $priorFixtures).ProviderPath
+} else {
+    Join-Path $root 'tests/fixtures'
+}
 $Package = (Resolve-Path -LiteralPath $Package).Path
 $out = Join-Path $root ('verification/package-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
-$priorFixtures = $env:HARVESTER_TEST_FIXTURES
 $archiveEvidence = $null
 if (Test-Path -LiteralPath $Package -PathType Leaf) {
     if ([IO.Path]::GetExtension($Package) -ine '.zip') { throw "Expected a release ZIP or package directory: $Package" }
@@ -53,7 +60,10 @@ if ($hasDashboard) {
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($exe))
     try {
         $faces = @($manifest.embedded_fonts | ForEach-Object { $_.source } | Sort-Object)
-        if (($faces -join ',') -cne 'assets/fonts/Outfit-SemiBold.ttf,assets/fonts/RussoOne-Regular.ttf') { throw 'Expected Outfit SemiBold and Russo One in the release manifest' }
+        $expectedFaces = @('assets/fonts/Inter-Bold.ttf','assets/fonts/Inter-ExtraBold.ttf','assets/fonts/Inter-Medium.ttf','assets/fonts/Inter-SemiBold.ttf') | Sort-Object
+        if (($faces -join ',') -cne ($expectedFaces -join ',')) { throw 'Expected all four Inter weights in the release manifest' }
+        $phosphorLicense = Get-Content -LiteralPath (Join-Path $Package 'notices/phosphor/LICENSE.txt') -Raw
+        if (-not $phosphorLicense.Contains('MIT License') -or -not $phosphorLicense.Contains('Copyright (c) 2023 Phosphor Icons')) { throw 'Missing Phosphor icon license' }
         foreach ($font in $manifest.embedded_fonts) {
             $source = @($sourceFiles | Where-Object { $_.path -ceq $font.source })
             if ($source.Count -ne 1 -or $source[0].sha256 -ine $font.sha256 -or $source[0].bytes -ne $font.bytes) { throw "Missing source identity for $($font.name)" }
@@ -133,7 +143,7 @@ function Run-Check([string]$Name,[string[]]$Arguments,[int]$ExpectedExit=0,[stri
     } finally { $process.Dispose() }
 }
 try {
-    $env:HARVESTER_TEST_FIXTURES = Join-Path $root 'tests/fixtures'
+    $env:HARVESTER_TEST_FIXTURES = $fixtures
     Run-Check 'help' @('--help')
     Run-Check 'version' @('--version')
     if ((Get-Content -LiteralPath (Join-Path $out 'version.stdout.log') -Raw).Trim() -cne "Harvester $($manifest.version)") { throw 'CLI and package versions differ' }
@@ -206,7 +216,7 @@ try {
     $inboxEvidence = if (Test-Path -LiteralPath $systemDll -PathType Leaf) {
         [ordered]@{path=$systemDll; version=(Get-Item -LiteralPath $systemDll).VersionInfo.FileVersion; sha256=(Get-FileHash -LiteralPath $systemDll -Algorithm SHA256).Hash.ToLowerInvariant()}
     } else { $null }
-    $labelEvidence=[ordered]@{path=$ExpectedLabels; sha256=(Get-FileHash -LiteralPath $ExpectedLabels -Algorithm SHA256).Hash.ToLowerInvariant(); comparison='Compared both observed loot values against the reference labels for all 24 screenshots'}
+    $labelEvidence=[ordered]@{path=$ExpectedLabels; sha256=(Get-FileHash -LiteralPath $ExpectedLabels -Algorithm SHA256).Hash.ToLowerInvariant(); fixtures=$fixtures; comparison='Compared both observed loot values against the reference labels for all 24 screenshots'}
     [ordered]@{schema='harvester-package-verification/v1'; reference_labels=$labelEvidence; archive=$archiveEvidence; package=$Package; executable_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant(); package_manifest_sha256=(Get-FileHash -LiteralPath (Join-Path $Package 'RELEASE_MANIFEST.json') -Algorithm SHA256).Hash.ToLowerInvariant(); source_identity_sha256=(Get-FileHash -LiteralPath (Join-Path $Package 'SOURCE_IDENTITY.json') -Algorithm SHA256).Hash.ToLowerInvariant(); passed=$passed; path=$cleanPath; working_directory=$work; inbox_directml=$inboxEvidence; checks=$checks} | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $out 'result.json') -Encoding UTF8
     Write-Host "EVIDENCE=$out"
 }

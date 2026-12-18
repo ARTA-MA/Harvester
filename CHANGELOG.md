@@ -1,3 +1,26 @@
+# Harvester 2.0.0
+
+**Windows 11 x64** · [Dashboard guide](docs/ui-2.0.md) · [Full demo (MP4)](docs/media/harvester-2.0.mp4) · [Automatic skip and match (MP4)](docs/media/harvester-2.0-match.mp4)
+
+The redesigned dashboard shows why a search paused. **Home** keeps available gold and elixir, active time and confirmed skips together. When a base qualifies, **Match found** marks each minimum it met. Select **View activity** to review the readings or **Resume search** to check the current base again. Both videos show the Windows app reading loot from a simulated game window.
+
+## Dashboard changes since 1.9.9
+
+- **Set up a search.** On first launch, select **Choose window** in Settings. On Home, drag the gold and elixir sliders or select an amount to enter an exact value. The editor explains invalid entries and enables **Save** once the value is valid.
+- **Control a session.** Enabling Auto Attack reveals the attack type. Enabling Auto Wall Upgrades reveals the wall trigger. Use **Start search** for loot alone or **Start session** from Home Village with automation enabled. **Stop** leaves the last readings visible and offers **Start again**.
+- **Find settings and results.** Settings groups controls under **Game and capture** and **Automation and limits**. Activity pairs gold and elixir readings on a timeline and highlights matches. Statistics separates lifetime resource totals from attack count and active runtime.
+- **Adjust motion.** The editor, session controls and match checks follow the Windows animation setting. To override it, save `full` or `reduced` in `Harvester.motion.txt` beside the executable and restart. Keyboard focus, pressed buttons and match confirmations remain visible with reduced motion.
+
+## Auto Attack
+
+- Single Edge and Around the Base monitor deployed heroes until the battle ends. After a portrait fades, sustained color and a visible health bar signal a recharge. Brief flashes are ignored. Each confirmed recharge allows a new ability attempt and up to two retries.
+- Harvester filters out troop counts beneath the Boost Heroes banner that could look like hero slots. Resuming Single Edge after deployment returns directly to battle monitoring.
+- Eleven new portraits bring recognition to 12 squad cards, including the existing Archer and Barbarian trio. Both attack types check the artwork and require a readable, positive stack count.
+
+## Upgrading from 1.9.9
+
+Close Harvester, extract the full ZIP into a new writable folder and copy `config.json`, `statistics.json` and `replays` to keep your settings, totals and clips. If you use a custom config path, keep using it. See the [installation and checksum instructions](README.md#install-or-upgrade-to-200) and [known issues under live verification](README.md#known-issues-under-live-verification).
+
 # Harvester 1.9.9
 
 Released December 13, 2026 for Windows 11 x64. [Download the release](https://github.com/ARTA-MA/Harvester/releases/tag/v1.9.9) · [Compare the source](https://github.com/ARTA-MA/Harvester/compare/v1.9.5...v1.9.9)

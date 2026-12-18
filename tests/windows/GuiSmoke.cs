@@ -96,28 +96,109 @@ public static class HarvesterGuiSmoke
             throw new Win32Exception(Marshal.GetLastWin32Error(), "GUI did not respond to message " + message);
     }
 
-    private static void Click(IntPtr window, int x, int y)
+    // The redesigned client is 436 x 584 logical pixels, scaled to the work area.
+    private static IntPtr PointAt(IntPtr window, int x, int y)
     {
         Rect bounds;
         Require(GetClientRect(window, out bounds), "Could not measure the dashboard");
-        double scale = bounds.right / 436.0;
-        int px = (int)Math.Round(x * scale), py = (int)Math.Round(y * scale);
-        var point = new IntPtr(px | (py << 16));
+        int px = (int)Math.Round(x * bounds.right / 436.0), py = (int)Math.Round(y * bounds.bottom / 584.0);
+        return new IntPtr(px | (py << 16));
+    }
+
+    private static void Click(IntPtr window, int x, int y)
+    {
+        var point = PointAt(window, x, y);
         Send(window, 0x201, new IntPtr(1), point);
         Send(window, 0x202, IntPtr.Zero, point);
     }
 
-    private static void EditField(IntPtr window, int x, int y, string text, int key)
+    private static Color Sample(Bitmap image, int x, int y)
+    {
+        return image.GetPixel((int)(x * image.Width / 436.0), (int)(y * image.Height / 584.0));
+    }
+
+    private static void ExpectColor(Bitmap image, int x, int y, int rgb, string control)
+    {
+        Color actual = Sample(image, x, y);
+        Color expected = Color.FromArgb(rgb);
+        const int tolerance = 14;
+        Require(Math.Abs(actual.R - expected.R) <= tolerance && Math.Abs(actual.G - expected.G) <= tolerance &&
+                Math.Abs(actual.B - expected.B) <= tolerance,
+                String.Format("{0} at ({1}, {2}) expected #{3:X6}, got #{4:X6}", control, x, y, rgb, actual.ToArgb() & 0xffffff));
+    }
+
+    private static IntPtr BeginEdit(IntPtr window, int x, int y, string text)
     {
         Click(window, x, y);
         IntPtr edit = FindWindowEx(window, IntPtr.Zero, "EDIT", null);
-        Require(edit != IntPtr.Zero, "Expected the dashboard's native edit control");
+        Require(edit != IntPtr.Zero, String.Format("No editor opened at ({0}, {1})", x, y));
         Require(SendMessage(edit, 0x000C, IntPtr.Zero, text) != IntPtr.Zero, "Could not edit the field");
+        return edit;
+    }
+
+    private static void WaitForEditorExit()
+    {
+        // The EDIT child is destroyed immediately. The outgoing panel still
+        // blocks clicks for 130 ms, plus time for the next Windows paint.
+        Thread.Sleep(200);
+    }
+
+    private static void EditField(IntPtr window, int x, int y, string text, int key, string screenshot = null)
+    {
+        IntPtr edit = BeginEdit(window, x, y, text);
+        if (screenshot != null)
+        {
+            Thread.Sleep(200);
+            using (Capture(window, screenshot)) { }
+        }
         Require(PostMessage(edit, 0x100, new IntPtr(key), new IntPtr(1)), "Could not post the modal key");
         var wait = Stopwatch.StartNew();
         while (FindWindowEx(window, IntPtr.Zero, "EDIT", null) != IntPtr.Zero && wait.ElapsedMilliseconds < 2000)
             Thread.Sleep(10);
         Require(FindWindowEx(window, IntPtr.Zero, "EDIT", null) == IntPtr.Zero, "Modal remained open after Enter or Escape");
+        WaitForEditorExit();
+    }
+
+    private static void CheckAmountEditor(IntPtr window, string output)
+    {
+        long gold = Threshold("min_gold");
+        IntPtr edit = BeginEdit(window, 370, 333, "-100");
+        Thread.Sleep(200);
+        using (var invalid = Capture(window, Path.Combine(output, "amount-invalid.png")))
+            ExpectColor(invalid, 290, 484, 0x374450, "Disabled Save");
+        Click(window, 338, 484);
+        Send(window, 0x100, new IntPtr(0x0D), new IntPtr(1));
+        Require(FindWindowEx(window, IntPtr.Zero, "EDIT", null) == edit && Threshold("min_gold") == gold,
+                "An invalid amount closed the editor or changed the threshold");
+        Require(SendMessage(edit, 0x000C, IntPtr.Zero, "1,250,000") != IntPtr.Zero, "Could not correct the amount");
+        using (var valid = Capture(window, Path.Combine(output, "amount-valid.png")))
+            ExpectColor(valid, 290, 484, 0x52e7d1, "Enabled Save");
+        Click(window, 338, 484);
+        Require(FindWindowEx(window, IntPtr.Zero, "EDIT", null) == IntPtr.Zero && Threshold("min_gold") == 1250000,
+                "Clicking Save did not commit the corrected amount");
+        WaitForEditorExit();
+    }
+
+    private static void CheckPartialTracks(IntPtr window, string output)
+    {
+        EditField(window, 370, 387, "1,000,000", 0x0D, Path.Combine(output, "elixir-editor.png"));
+        Require(Threshold("min_elixir") == 1000000, "The elixir field did not save the entered amount");
+        // Exercise drag cancellation on the actual window before taking the reference-sized sample.
+        Send(window, 0x201, new IntPtr(1), PointAt(window, 268, 359));
+        Send(window, 0x200, new IntPtr(1), PointAt(window, 350, 359));
+        Send(window, 0x1F, IntPtr.Zero, IntPtr.Zero); // WM_CANCELMODE
+        Send(window, 0x202, IntPtr.Zero, PointAt(window, 350, 359));
+        Require(Threshold("min_gold") == 1250000, "A cancelled drag committed a preview");
+        Thread.Sleep(200);
+        using (var partial = Capture(window, Path.Combine(output, "partial-tracks.png")))
+        {
+            ExpectColor(partial, 48, 359, 0xdb982c, "Gold track");
+            ExpectColor(partial, 48, 413, 0xbb5b99, "Elixir track");
+            ExpectColor(partial, 268, 359, 0xffd36e, "Restored gold thumb");
+            ExpectColor(partial, 218, 413, 0xff85c7, "Elixir thumb");
+            ExpectColor(partial, 340, 359, 0x505d70, "Inactive gold track");
+            ExpectColor(partial, 340, 413, 0x505d70, "Inactive elixir track");
+        }
     }
 
     private static void SwitchTabByKeyboard(IntPtr window, int number)
@@ -157,32 +238,49 @@ public static class HarvesterGuiSmoke
     {
         Require(!Enabled("auto_attack") && !Enabled("auto_wall_upgrades") && Threshold("wall_storage_percent") == 90,
                 "New automation features must be opted into separately");
-        Click(window, 108, 345);
+        Click(window, 108, 456);
         Require(Enabled("auto_attack") && !Enabled("auto_wall_upgrades"), "Auto Attack altered wall settings");
-        Click(window, 108, 393);
+        Click(window, 108, 499);
         Send(window, 0x100, new IntPtr(0x28), new IntPtr(1));
         Send(window, 0x100, new IntPtr(0x0D), new IntPtr(1));
         string config = File.ReadAllText(Environment.GetEnvironmentVariable("COC_CONFIG_PATH"));
         Require(Regex.IsMatch(config, "\"attack_type\"\\s*:\\s*\"around_the_base\""),
                 "Attack type picker did not save Around the Base");
-        Click(window, 305, 345);
+        Click(window, 305, 456);
         Require(Enabled("auto_attack") && Enabled("auto_wall_upgrades"), "Could not combine the two options");
-        Click(window, 108, 345);
+        Click(window, 108, 456);
         Require(!Enabled("auto_attack") && Enabled("auto_wall_upgrades"), "Auto Walls depended on Auto Attack");
-        EditField(window, 376, 393, "85", 0x0D);
-        EditField(window, 376, 393, "9", 0x1B);
+        // With Auto Attack off, the wall trigger moves to the first column.
+        EditField(window, 160, 499, "85", 0x0D, Path.Combine(output, "wall-editor.png"));
+        EditField(window, 160, 499, "9", 0x1B);
         Require(Threshold("wall_storage_percent") == 85, "Storage threshold edit did not persist");
+        Thread.Sleep(200);
         using (Capture(window, Path.Combine(output, "walls-only.png"))) { }
-        Click(window, 90, 417);
+        // Keep the fixture on this private desktop. Hidden mode uses Windows virtual desktops.
+        Require(Enabled("stay_visible"), "Expected visible mode for the private fixture");
+        Click(window, 90, 545);
+        // Stop is revealed as Start contracts over 220 ms.
+        Thread.Sleep(260);
         using (var active = Capture(window, Path.Combine(output, "walls-started.png")))
         {
-            double scale = active.Width / 436.0;
-            Color primary = active.GetPixel((int)(45 * scale), (int)(418 * scale));
-            Color stop = active.GetPixel((int)(314 * scale), (int)(418 * scale));
-            Require(primary.G > primary.R + 50 && stop.G < stop.R + 50,
-                    "Walls-only Start did not expose the session's Pause and Stop controls");
+            // Pause can be anywhere between pressed and released during this capture.
+            Color pause = Sample(active, 45, 545);
+            Require(pause.G > 180 && pause.B > 155 && pause.R < 110, "The session's Pause button is missing");
+            ExpectColor(active, 294, 545, 0x252d3a, "Stop");
         }
-        Click(window, 343, 416);
+        Click(window, 343, 545);
+        // The fixture is stopped before we change the search mode or close the dashboard.
+        var wait = Stopwatch.StartNew();
+        while (true)
+        {
+            Thread.Sleep(100);
+            using (var stopped = Capture(window, Path.Combine(output, "walls-stopped.png")))
+            {
+                Color start = Sample(stopped, 390, 545);
+                if (start.G > 200 && start.B > 180 && start.R < 110) break;
+            }
+            Require(wait.ElapsedMilliseconds < 10000, "Stop did not return to the full-width Start button");
+        }
     }
 
     private static void CheckThresholdBar(IntPtr window, string property, int labelY, int barY)
@@ -190,7 +288,7 @@ public static class HarvesterGuiSmoke
         // Exact entry supports values above the slider's range.
         EditField(window, 370, labelY, "2500000", 0x0D);
         Require(Threshold(property) == 2500000, "Exact entry unexpectedly capped " + property);
-        Click(window, 405, barY);
+        Click(window, 420, barY);
         Require(Threshold(property) == 2000000, "Pointer did not select the bar maximum for " + property);
 
         // Reach this slider in ordinary Tab order; preserve the other bar while looking for it.
@@ -229,9 +327,9 @@ public static class HarvesterGuiSmoke
     private static int ChangedSamples(Bitmap first, Bitmap second)
     {
         int changed = 0;
-        for (int y = 0; y < first.Height; y += 6)
-            for (int x = 0; x < first.Width; x += 6)
-                if (first.GetPixel(x, y) != second.GetPixel(x, y)) changed++;
+        for (int y = 0; y < 584; y += 6)
+            for (int x = 0; x < 436; x += 6)
+                if (Sample(first, x, y) != Sample(second, x, y)) changed++;
         return changed;
     }
 
@@ -376,7 +474,10 @@ public static class HarvesterGuiSmoke
                 WaitForFade(window);
                 using (var initial = Capture(window, Path.Combine(output, "first-run.png")))
                 {
-                    Click(window, 290, 152);
+                    Require(Math.Abs(initial.Height - initial.Width * 584.0 / 436.0) < 2,
+                            "Unexpected dashboard aspect ratio");
+                    ExpectColor(initial, 290, 225, 0x52e7d1, "First-run window picker");
+                    Click(window, 290, 225);
                     Send(window, 0x100, new IntPtr(0x0D), new IntPtr(1));
                     string config = File.ReadAllText(Environment.GetEnvironmentVariable("COC_CONFIG_PATH"));
                     Require(config.Contains("\"" + gameTitle + "\""), "First-run picker did not save the selected game");
@@ -384,6 +485,7 @@ public static class HarvesterGuiSmoke
                     using (var home = Capture(window, Path.Combine(output, "selected-home.png")))
                     {
                         Require(ChangedSamples(initial, home) > 120, "Choosing the game did not open Home");
+                        ExpectColor(home, 60, 86, 0x52e7d1, "Home tab indicator");
                         SwitchTabByKeyboard(window, 1);
                         Thread.Sleep(300);
                         using (var shortcut = Capture(window, Path.Combine(output, "home-shortcut.png")))
@@ -391,31 +493,53 @@ public static class HarvesterGuiSmoke
                         SwitchTabByKeyboard(window, 3);
                         Thread.Sleep(300);
                         using (var stats = Capture(window, Path.Combine(output, "statistics.png")))
+                        {
                             Require(ChangedSamples(home, stats) > 120, "Statistics shortcut did not open the statistics panel");
+                            ExpectColor(stats, 260, 86, 0x52e7d1, "Statistics tab indicator");
+                        }
+                        SwitchTabByKeyboard(window, 4);
+                        Thread.Sleep(300);
+                        using (var activity = Capture(window, Path.Combine(output, "activity.png")))
+                            ExpectColor(activity, 365, 86, 0x52e7d1, "Activity tab indicator");
                     }
                     SwitchTabByKeyboard(window, 2);
                     Thread.Sleep(300);
-                    using (Capture(window, Path.Combine(output, "settings.png"))) { }
-                    Click(window, 330, 238);
+                    using (var settings = Capture(window, Path.Combine(output, "settings.png")))
+                        ExpectColor(settings, 155, 86, 0x52e7d1, "Settings tab indicator");
+                    Click(window, 240, 250);
                     Send(window, 0x100, new IntPtr(0x28), new IntPtr(1));
                     Send(window, 0x100, new IntPtr(0x0D), new IntPtr(1));
-                    EditField(window, 355, 502, "7.5", 0x0D);
-                    EditField(window, 355, 373, "250", 0x0D);
+                    EditField(window, 355, 541, "7.5", 0x0D, Path.Combine(output, "settings-editor.png"));
+                    EditField(window, 355, 497, "2.5", 0x0D);
+                    EditField(window, 355, 409, "250", 0x0D);
                     Require(Threshold("attack_click_delay_ms") == 250, "Attack click delay did not persist from Settings");
-                    EditField(window, 355, 416, "321", 0x0D);
-                    EditField(window, 355, 416, "912", 0x1B);
+                    EditField(window, 355, 453, "321", 0x0D);
+                    EditField(window, 355, 453, "912", 0x1B);
                     SwitchTabByKeyboard(window, 1);
                     Thread.Sleep(300);
-                    using (Capture(window, Path.Combine(output, "home.png"))) { }
-                    Click(window, 330, 150);
+                    using (var home = Capture(window, Path.Combine(output, "home.png")))
+                    {
+                        ExpectColor(home, 48, 529, 0x65edd6, "Start gradient top");
+                        ExpectColor(home, 48, 561, 0x45dbc5, "Start gradient bottom");
+                    }
+                    Send(window, 0x201, new IntPtr(1), PointAt(window, 90, 545));
+                    using (var pressed = Capture(window, Path.Combine(output, "start-pressed.png")))
+                        ExpectColor(pressed, 48, 529, 0x35cbb4, "Pressed Start");
+                    Send(window, 0x202, IntPtr.Zero, PointAt(window, 90, 510));
+                    Click(window, 336, 291);
                     Send(window, 0x100, new IntPtr(0x28), new IntPtr(1));
                     Send(window, 0x100, new IntPtr(0x0D), new IntPtr(1));
+                    CheckAmountEditor(window, output);
+                    CheckPartialTracks(window, output);
                     long previousGold = Threshold("min_gold");
-                    EditField(window, 370, 250, "10000", 0x1B);
+                    EditField(window, 370, 333, "10000", 0x1B);
                     Require(Threshold("min_gold") == previousGold, "Escape committed a threshold edit");
-                    CheckThresholdBar(window, "min_gold", 250, 269);
-                    CheckThresholdBar(window, "min_elixir", 293, 313);
+                    CheckThresholdBar(window, "min_gold", 333, 359);
+                    CheckThresholdBar(window, "min_elixir", 387, 413);
                     CheckHomeAutomation(window, output);
+                    Click(window, 108, 291);
+                    Send(window, 0x100, new IntPtr(0x28), new IntPtr(1));
+                    Send(window, 0x100, new IntPtr(0x0D), new IntPtr(1));
                     Send(window, 0x10, IntPtr.Zero, IntPtr.Zero);
                     uint exit;
                     uint wait = WaitForSingleObject(child, 10000);

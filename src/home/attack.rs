@@ -377,6 +377,7 @@ pub struct AttackSession {
     deployment_started: Option<Instant>,
     drop_mode: DropMode,
     single_edge: Option<camera::Deployment>,
+    single_edge_complete: bool,
 }
 
 impl AttackSession {
@@ -501,6 +502,11 @@ pub fn deploy_and_return(io: &mut impl HomeIo, session: &mut AttackSession) -> R
             BattleView::Scout | BattleView::Battle => {}
         }
         session.verify_opponent(&frame)?;
+        // On resume the old deployment boundary can be hidden by battle effects.
+        // Once all units are out, the remaining inputs are on the hero bar.
+        if session.single_edge_complete {
+            break;
+        }
         if let Some(pending) = session.pending {
             let remaining = troops::observed_count(io, &frame, &pending.card)?
                 .ok_or_else(|| anyhow::anyhow!("Could not verify the interrupted troop stack"))?;
@@ -564,17 +570,18 @@ pub fn deploy_and_return(io: &mut impl HomeIo, session: &mut AttackSession) -> R
         }
         session.spent.push(card.identity);
     }
+    session.single_edge_complete = true;
     io.step("Auto Attack / wait for battle results");
     wait_for_results(io, session)?;
     return_to_village(io, session)
 }
 
-fn wait_for_results(io: &mut impl HomeIo, session: &AttackSession) -> Result<()> {
+fn wait_for_results(io: &mut impl HomeIo, session: &mut AttackSession) -> Result<()> {
     let mut mismatch_since = None;
     until(
         io,
         Duration::from_secs(230),
-        |_, f| {
+        |io, f| {
             if return_button(f).is_some() {
                 return Ok(Some(()));
             }
@@ -588,6 +595,9 @@ fn wait_for_results(io: &mut impl HomeIo, session: &AttackSession) -> Result<()>
                     }
                 } else {
                     mismatch_since = None;
+                    if session.accepted && !session.returning && next_button(f).is_none() {
+                        support::watch_heroes(io, session, f)?;
+                    }
                 }
             }
             Ok(None)

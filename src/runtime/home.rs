@@ -70,11 +70,11 @@ impl NativeHome<'_, '_> {
         ])
     }
 
-    fn prepare_tap(&mut self, point: [f64; 2]) -> Result<bool> {
+    fn prepare_tap(&mut self, allowed: impl FnOnce(&Frame) -> bool) -> Result<bool> {
         if !self.pacing.interval.is_zero() && self.pacing.last_start.is_some() {
             self.wait(self.pacing.remaining(Instant::now()))?;
             // Battle results can appear while a paced sequence is waiting.
-            if !attack::deployment_tap_visible(&self.frame()?, point) {
+            if !allowed(&self.frame()?) {
                 return Ok(false);
             }
         }
@@ -84,7 +84,7 @@ impl NativeHome<'_, '_> {
     }
 
     fn mouse_tap(&mut self, point: [f64; 2], quick: bool) -> Result<()> {
-        if !self.prepare_tap(point)? {
+        if !self.prepare_tap(|frame| attack::deployment_tap_visible(frame, point))? {
             return Ok(());
         }
         let at = self.point(point)?;
@@ -158,16 +158,16 @@ impl HomeIo for NativeHome<'_, '_> {
         self.tap(point)?;
         Ok(false)
     }
-    fn tap_ability(&mut self, point: [f64; 2]) -> Result<()> {
-        if !self.prepare_tap(point)? {
-            return Ok(());
+    fn tap_ability(&mut self, point: [f64; 2], ready: &dyn Fn(&Frame) -> bool) -> Result<bool> {
+        if !self.prepare_tap(ready)? {
+            return Ok(false);
         }
         let size = self.size.context("Missing game capture dimensions")?;
         let at = self.point(point)?;
         let game = self.io.target.game;
         let target = platform::gesture_target(game, size, at)?;
         if platform::foreground_tap(game, size, at, || self.io.control.is_active())? {
-            return Ok(());
+            return Ok(true);
         }
         let anchor = platform::frame_anchor(game, size, at)?;
         ensure!(
@@ -176,7 +176,7 @@ impl HomeIo for NativeHome<'_, '_> {
             })?,
             "Hero ability input was interrupted"
         );
-        Ok(())
+        Ok(true)
     }
     fn deployment_batch(&self, requested: usize) -> usize {
         if self.pacing.interval.is_zero() {

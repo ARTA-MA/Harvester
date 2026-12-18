@@ -23,7 +23,9 @@ impl HomeIo for Replay {
     fn zoom(&mut self, _: Point, _: i16) -> Result<()> {
         bail!("unexpected zoom")
     }
-    fn wait(&mut self, _: Duration) -> Result<()> {
+    fn wait(&mut self, duration: Duration) -> Result<()> {
+        // Exercise the same time-based portrait transitions in optimized builds.
+        std::thread::sleep(duration);
         Ok(())
     }
     fn number(&mut self, _: &Frame) -> Result<Option<i64>> {
@@ -440,7 +442,7 @@ fn waits_through_a_fading_battle_hud_without_sending_input() {
         frames: VecDeque::from([load("battle-hud"), load("result")]),
         taps: Vec::new(),
     };
-    let session = AttackSession {
+    let mut session = AttackSession {
         accepted: true,
         opponent: Some(opponent::Opponent::read(&fixture_crop("opponent", 0, 0)).unwrap()),
         ..Default::default()
@@ -451,8 +453,66 @@ fn waits_through_a_fading_battle_hud_without_sending_input() {
             .verify_opponent(replay.frames.front().unwrap())
             .is_err()
     );
-    wait_for_results(&mut replay, &session).unwrap();
+    wait_for_results(&mut replay, &mut session).unwrap();
     assert!(replay.taps.is_empty());
+}
+
+#[test]
+fn resumed_single_edge_monitors_only_the_deployed_hero_until_results() -> Result<()> {
+    let mut battle = load("battle-hud");
+    for overlay in [
+        fixture_crop("opponent", 0, 0),
+        fixture_crop("support/warden-siege", 410, 852),
+    ] {
+        for (dst, src) in battle.bgr.iter_mut().zip(overlay.bgr) {
+            *dst = (*dst).max(src);
+        }
+    }
+    let mut session = AttackSession {
+        accepted: true,
+        opponent: Some(opponent::Opponent::read(&battle)?),
+        ..Default::default()
+    };
+    let mut replay = Replay {
+        frames: VecDeque::new(),
+        taps: Vec::new(),
+    };
+    let scout = fixture_crop("support/warden-scout", 410, 852);
+    support::prepare(&mut replay, &mut session, &scout)?;
+    // Use a grey version of the same deployed card for the initial cooldown.
+    let mut grey = battle.clone();
+    for y in 946..1040 {
+        for x in 678..786 {
+            let at = (y * grey.width + x) * 3;
+            let shade = grey.bgr[at + 1];
+            grey.bgr[at..at + 3].fill(shade);
+        }
+    }
+    // All four heroes and the siege machine are already deployed.
+    replay.frames = std::iter::repeat_n(grey.clone(), 6).collect();
+    assert!(
+        support::deploy_units(&mut replay, &mut session, &[[0.3, 0.5]], grey.clone())?.is_some()
+    );
+    assert!(replay.taps.is_empty());
+
+    // Resume without a saved map. Only the Warden regains color.
+    session.single_edge_complete = true;
+    replay.frames = [
+        grey.clone(),
+        grey,
+        battle.clone(),
+        battle.clone(),
+        battle,
+        load("result"),
+        load("result"),
+        load("home"),
+    ]
+    .into();
+    deploy_and_return(&mut replay, &mut session)?;
+    assert_eq!(replay.taps.len(), 2, "{:?}", replay.taps);
+    assert!((replay.taps[0][0] * 1920. - 735.).abs() < 8.);
+    assert!(replay.taps[1][1] < 0.90);
+    Ok(())
 }
 
 #[test]

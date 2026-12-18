@@ -58,17 +58,22 @@ function New-ReleaseFiles([string]$Destination, [string]$archive, [string]$check
     }
     Copy-Payload $Executable 'Harvester.exe'
     Copy-Payload (Join-Path $root 'config.example.json') 'config.json'
-    Copy-Payload (Join-Path $root 'media/dashboard.png') 'media/dashboard.png'
-    Copy-Payload (Join-Path $root 'media/statistics.png') 'media/statistics.png'
-    Copy-Payload (Join-Path $root 'media/scouting-session.png') 'media/scouting-session.png'
-    foreach ($name in @('README.md','CHANGELOG.md','LICENSE')) { Copy-Payload (Join-Path $root $name) $name }
+    # Include only the public documentation and its linked media.
+    foreach ($name in @(
+        'README.md', 'CHANGELOG.md', 'LICENSE', 'docs/ui-2.0.md',
+        'media/dashboard.png', 'media/statistics.png', 'media/scouting-session.png',
+        'docs/images/ui-2.0/settings.png', 'docs/images/ui-2.0/editor.png', 'docs/images/ui-2.0/activity.png',
+        'docs/media/harvester-2.0.jpg', 'docs/media/harvester-2.0.mp4', 'docs/media/harvester-2.0-match.mp4'
+    )) {
+        Copy-Payload (Join-Path $root $name) $name
+    }
     foreach ($folder in @('assets/models','assets/selftest')) {
         Get-ChildItem -LiteralPath (Join-Path $root $folder) -File | Sort-Object Name | ForEach-Object { Copy-Payload $_.FullName (Join-Path $folder $_.Name) }
     }
     foreach ($name in @('onnxruntime.dll','onnxruntime_providers_shared.dll','LICENSE','ThirdPartyNotices.txt')) {
         Copy-Payload (Join-Path $root "assets/runtime/$name") "assets/runtime/$name"
     }
-    foreach ($notice in @('paddleocr/LICENSE','opencv/LICENSE','fonts/outfit/OFL.txt','fonts/russoone/OFL.txt')) {
+    foreach ($notice in @('paddleocr/LICENSE','opencv/LICENSE','fonts/outfit/OFL.txt','fonts/russoone/OFL.txt','fonts/inter/OFL.txt','phosphor/LICENSE.txt')) {
         Copy-Payload (Join-Path $root "notices/$notice") "notices/$notice"
     }
     $dependencies = @()
@@ -90,8 +95,10 @@ function New-ReleaseFiles([string]$Destination, [string]$archive, [string]$check
     $sourceIdentity | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Destination 'SOURCE_IDENTITY.json') -Encoding UTF8
     $payload = @(Get-ChildItem -LiteralPath $Destination -File -Recurse | Sort-Object FullName | ForEach-Object { [ordered]@{path=$_.FullName.Substring($Destination.TrimEnd('\','/').Length+1) -replace '\\','/'; bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()} })
     $fonts = @(
-        [ordered]@{name='Russo One'; source='assets/fonts/RussoOne-Regular.ttf'; license='notices/fonts/russoone/OFL.txt'},
-        [ordered]@{name='Outfit SemiBold'; source='assets/fonts/Outfit-SemiBold.ttf'; license='notices/fonts/outfit/OFL.txt'}
+        [ordered]@{name='Inter Medium'; source='assets/fonts/Inter-Medium.ttf'; license='notices/fonts/inter/OFL.txt'},
+        [ordered]@{name='Inter SemiBold'; source='assets/fonts/Inter-SemiBold.ttf'; license='notices/fonts/inter/OFL.txt'},
+        [ordered]@{name='Inter Bold'; source='assets/fonts/Inter-Bold.ttf'; license='notices/fonts/inter/OFL.txt'},
+        [ordered]@{name='Inter ExtraBold'; source='assets/fonts/Inter-ExtraBold.ttf'; license='notices/fonts/inter/OFL.txt'}
     )
     # Latin-1 preserves every byte for an ordinal search, including embedded zeroes.
     $byteEncoding = [Text.Encoding]::GetEncoding(28591)

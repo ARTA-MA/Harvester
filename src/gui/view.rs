@@ -1,38 +1,90 @@
-use super::app::{Action, Choice, Dashboard, Field, Tab, compact};
-use super::paint::{Align, Color, Icon, Rect, Shape};
+//! Dashboard layout. All geometry is in 96-DPI logical pixels. The Win32 window
+//! and the replay renderer consume the same display list and hit map.
+mod editor;
+mod home;
+mod popup;
+mod tabs;
+
+use super::app::{Action, Choice, Dashboard, Field, Tab};
+use super::paint::{Align, Art, Color, Icon, Rect, Shape, Weight, measure};
+use Align::{Center, Left, Right};
 use Rect as R;
+use Weight::{Bold, ExtraBold, Medium, SemiBold};
+pub use editor::{edit_index_at, edit_rect, exiting_editor_contains};
 use harvester::logic::format_number;
 use std::time::Instant;
+
 pub const W: f32 = 436.;
 pub const H: f32 = 584.;
-pub const TRACK_X: f32 = 32.;
-pub const TRACK_W: f32 = W - 64.;
+pub const TRACK_X: f32 = 18.;
+pub const TRACK_W: f32 = W - 2. * TRACK_X;
 pub const SLIDER_MAX: i64 = 2_000_000;
-const BG: Color = 0xff151515;
-const BAR: Color = 0xff171819;
-const CARD: Color = 0xff1e1e1e;
-const ROW: Color = 0xff232323;
-const INSET: Color = 0xff191919;
-const INPUT: Color = 0xff222224;
-const EDGE: Color = 0xff2d2d2f;
-const CYAN: Color = 0xff29eff6;
-const TEAL: Color = 0xff26b4b8;
-const TEXT: Color = 0xfff4f4f4;
-const MUTED: Color = 0xffc6c6c6;
-const DIM: Color = 0xff888c8d;
+
+const BG: Color = 0xff10141c;
+const CARD: Color = 0xff191f2a;
+const CONTROL: Color = 0xff1c2330;
+const EDGE: Color = 0xff303948;
+const TEAL: Color = 0xff52e7d1;
+const INK: Color = 0xff0a2524;
+const TEXT: Color = 0xfff3f6fc;
+const MUTED: Color = 0xffb4bfd0;
+const GOLD: Color = 0xffffd36e;
+const ELIXIR: Color = 0xffff85c7;
+const GOOD: Color = 0xff73e9a7;
+const ERROR: Color = 0xffffaaa4;
+const FOCUS: Color = 0xffa1f9ec;
+const TABS: [(f32, f32); 4] = [(16., 91.), (108., 102.), (211., 110.), (322., 98.)];
+
+impl Field {
+    // Keep the editor and its source row aligned, including the optional wall row.
+    fn row_top(self) -> f32 {
+        match self {
+            Self::Gold => 318.,
+            Self::Elixir => 372.,
+            Self::WallStorage => 484.,
+            Self::AttackDelay => 387.,
+            Self::Skips => 431.,
+            Self::Timeout => 475.,
+            Self::PanelTimeout => 519.,
+        }
+    }
+}
+
 pub struct View {
     pub shapes: Vec<Shape>,
     pub hits: Vec<(Rect, Action)>,
     now: Instant,
 }
+
+fn opacity(color: Color, alpha: f32) -> Color {
+    let a = ((color >> 24) as f32 * alpha.clamp(0., 1.)).round() as u32;
+    (color & 0x00ff_ffff) | (a << 24)
+}
+
+fn lock_blend(m: &Dashboard, frame: Option<super::motion::SessionFrame>) -> f32 {
+    // A slow shutdown must not snap the controls back to their locked positions.
+    // Hit testing separately requires the worker to have joined.
+    let locked = m.busy() && (m.status != "Stopping" || m.motion.reduced);
+    frame.map_or(u8::from(locked) as f32, |f| f.locked())
+}
+
+fn interrupted(m: &Dashboard, phase: super::motion::Phase) -> Option<super::motion::SessionFrame> {
+    m.stop_origin
+        .as_ref()
+        .and_then(|s| s.frame)
+        .filter(|old| old.phase == phase)
+}
+
+fn mix(from: Color, to: Color, amount: f32) -> Color {
+    let channel = |shift: u32| {
+        let a = ((from >> shift) & 255) as f32;
+        let b = ((to >> shift) & 255) as f32;
+        ((a + (b - a) * amount).round() as u32) << shift
+    };
+    channel(24) | channel(16) | channel(8) | channel(0)
+}
+
 impl View {
-    fn new() -> Self {
-        Self {
-            shapes: Vec::new(),
-            hits: Vec::new(),
-            now: Instant::now(),
-        }
-    }
     pub fn hit(&self, x: f32, y: f32) -> Option<Action> {
         self.hits
             .iter()
@@ -46,9 +98,52 @@ impl View {
     fn border(&mut self, r: Rect, radius: f32, color: Color, width: f32) {
         self.shapes.push(Shape::Border(r, radius, color, width));
     }
-    fn text(&mut self, r: Rect, s: impl Into<String>, size: f32, a: Align, c: Color) {
-        self.shapes
-            .push(Shape::Text(r, s.into(), size, a, c, false));
+    fn panel(&mut self, r: Rect, radius: f32, face: Color, stroke: Color) {
+        self.fill(r, radius, face);
+        self.border(r, radius, stroke, 1.);
+    }
+    fn text(
+        &mut self,
+        r: Rect,
+        s: impl Into<String>,
+        size: f32,
+        weight: Weight,
+        color: Color,
+        layout: (Align, f32),
+    ) {
+        self.shapes.push(Shape::Label(
+            r,
+            s.into(),
+            size,
+            layout.0,
+            color,
+            weight,
+            layout.1,
+        ));
+    }
+    fn label(&mut self, r: Rect, s: impl Into<String>, size: f32, weight: Weight, color: Color) {
+        self.text(r, s, size, weight, color, (Left, 0.));
+    }
+    fn value(
+        &mut self,
+        r: Rect,
+        text: String,
+        size: f32,
+        color: Color,
+        tracking: f32,
+        align: Align,
+    ) {
+        let weight = if size >= 18. { Bold } else { SemiBold };
+        let width = measure(&text, size, weight, tracking);
+        let scale = (r.w / width.max(1.)).min(1.);
+        self.text(
+            r,
+            text,
+            (size * scale).max(10.),
+            weight,
+            color,
+            (align, tracking * scale),
+        );
     }
     fn hitbox(&mut self, r: Rect, a: Action) {
         self.hits.push((r, a));
@@ -56,616 +151,187 @@ impl View {
     fn icon(&mut self, icon: Icon, r: Rect, color: Color) {
         self.shapes.push(Shape::Icon(icon, r, color));
     }
-    fn button(
-        &mut self,
-        m: &Dashboard,
-        r: Rect,
-        label: &str,
-        a: Action,
-        primary: bool,
-        enabled: bool,
-    ) {
-        let press = if enabled {
-            m.motion.highlight(a, self.now).1
-        } else {
-            0.
-        };
-        let face = R::new(
-            r.x + 2. * press,
-            r.y + press,
-            r.w - 4. * press,
-            r.h - 2. * press,
-        );
-        self.fill(
-            face,
-            5.,
-            if !enabled {
-                ROW
-            } else if primary {
-                TEAL
-            } else {
-                0xff2b2c2d
-            },
-        );
-        self.text(
-            face,
-            label,
-            if r.h >= 38. { 15. } else { 12.5 },
-            Align::Center,
-            if !enabled {
-                DIM
-            } else if primary {
-                0xff101316
-            } else {
-                TEXT
-            },
-        );
-        if enabled {
-            self.hitbox(r, a);
-        }
+    fn art(&mut self, art: Art, r: Rect) {
+        self.shapes.push(Shape::Art(art, r));
+    }
+    fn switch(&mut self, r: Rect, on: bool, off: Color) {
+        self.fill(r, 10., if on { TEAL } else { off });
+        let knob = R::new(r.x + if on { 17. } else { 3. }, r.y + 3., 14., 14.);
+        self.shapes
+            .push(Shape::Shadow(knob, 7., 0x24000000, 1., 2.));
+        self.fill(knob, 7., if on { INK } else { 0xffeff3fc });
     }
     fn picker(&mut self, m: &Dashboard, r: Rect, name: &str, choice: Choice) {
-        self.fill(r, 3., INPUT);
-        self.border(r, 3., EDGE, 1.);
-        self.text(
-            R::new(r.x + 7., r.y, r.w - 28., r.h),
+        use super::motion::Phase;
+
+        let locked = m.busy();
+        let (session, blend) = if matches!(choice, Choice::Mode | Choice::Rule) {
+            let frame = m.motion.session(self.now);
+            (frame, lock_blend(m, frame))
+        } else {
+            (None, u8::from(locked) as f32)
+        };
+        let bg = mix(CONTROL, 0xff161b24, blend);
+        let edge = mix(0xff344050, 0xff242c38, blend);
+        let fg = mix(TEXT, MUTED, blend);
+        let icon = mix(MUTED, 0xff798798, blend);
+        self.panel(r, 7., bg, edge);
+        let left = r.x + 12.;
+        let mid = r.y + r.h / 2.;
+        match choice {
+            Choice::Mode => self.icon(Icon::Eye, R::new(left, mid - 5., 16., 10.66), icon),
+            Choice::Rule => self.icon(Icon::Intersect, R::new(left, mid - 8., 16., 16.), icon),
+            Choice::AttackType => self.icon(Icon::Sword, R::new(left, mid - 7., 16., 16.), icon),
+            Choice::Window => self.icon(Icon::Monitor, R::new(left, mid - 7., 13.65, 12.6), icon),
+            Choice::Backend => {}
+        }
+        let inset = if choice == Choice::Backend { 12. } else { 36. };
+        self.label(
+            R::new(r.x + inset, r.y, r.w - inset - 26., r.h),
             name,
-            12.5,
-            Align::Left,
-            if m.busy() { DIM } else { CYAN },
-        );
-        self.icon(
-            Icon::Down,
-            R::new(r.x + r.w - 20., r.y + (r.h - 12.) / 2., 12., 12.),
-            DIM,
-        );
-        if !m.busy() {
-            self.hitbox(r, Action::Select(choice));
-        }
-    }
-    fn toggle(&mut self, m: &Dashboard, row: Rect, label: &str, on: bool, action: Action) {
-        self.fill(row, 5., ROW);
-        self.text(
-            R::new(row.x + 8., row.y, row.w - 54., row.h),
-            label,
             13.,
-            Align::Left,
-            MUTED,
+            SemiBold,
+            fg,
         );
-        let r = R::new(row.x + row.w - 42., row.y + (row.h - 16.) / 2., 30., 16.);
-        self.fill(r, 8., if on { TEAL } else { INSET });
-        let enabled = !m.busy() || action == Action::Replay;
-        self.border(r, 8., if enabled { CYAN } else { DIM }, 1.);
-        self.fill(
-            R::new(r.x + if on { 16. } else { 3. }, r.y + 2.5, 11., 11.),
-            5.5,
-            if on { 0xff131819 } else { TEAL },
-        );
-        if enabled {
-            self.hitbox(row, action);
-        }
-    }
-    fn field_row(&mut self, m: &Dashboard, y: f32, label: &str, display: String, f: Field) {
-        let r = R::new(31., y, W - 62., 37.);
-        self.fill(r, 5., ROW);
-        self.text(R::new(39., y, 205., 37.), label, 13., Align::Left, MUTED);
-        self.text(
-            R::new(242., y, W - 291., 37.),
-            display,
-            13.,
-            Align::Right,
-            if m.busy() { DIM } else { CYAN },
-        );
-        if !m.busy() {
-            self.hitbox(r, Action::Edit(f));
-        }
-    }
-    fn slider(&mut self, m: &Dashboard, y: f32, label: &str, f: Field, value: i64) {
-        self.text(R::new(31., y, 245., 22.), label, 13., Align::Left, TEXT);
-        let val = R::new(W - 124., y, 93., 22.);
-        self.text(
-            val,
-            compact(value),
-            13.,
-            Align::Right,
-            if m.busy() { DIM } else { 0xff31c4c8 },
-        );
-        let x = TRACK_X + TRACK_W * (value as f32 / SLIDER_MAX as f32).clamp(0., 1.);
-        let track_y = y + 28.;
-        self.fill(R::new(TRACK_X, track_y, TRACK_W, 3.), 1.5, BG);
-        self.fill(
-            R::new(TRACK_X, track_y, x - TRACK_X, 3.),
-            1.5,
-            if m.busy() { DIM } else { CYAN },
-        );
-        self.fill(R::new(x - 7., track_y - 5.5, 14., 14.), 7., 0xff3a404d);
-        self.fill(
-            R::new(x - 4.5, track_y - 3., 9., 9.),
-            4.5,
-            if m.busy() { DIM } else { CYAN },
-        );
-        if !m.busy() {
-            self.hitbox(val, Action::Edit(f));
-            self.hitbox(
-                R::new(TRACK_X - 6., track_y - 8., TRACK_W + 12., 19.),
-                Action::Slider(f),
+        let (caret, lock) = match session {
+            Some(f) if f.phase == Phase::Start => (f.exit(70), f.enter(80, 120)),
+            Some(f) if f.phase == Phase::Stop => {
+                let (caret, lock) = interrupted(m, Phase::Start)
+                    .map_or((0., 1.), |old| (old.exit(70), old.enter(80, 120)));
+                (caret + (1. - caret) * f.enter(100, 120), lock * f.exit(70))
+            }
+            _ => (1. - blend, blend),
+        };
+        if lock > 0. {
+            self.icon(
+                Icon::LockSimple,
+                R::new(r.x + r.w - 24., mid - 7., 11.56, 13.),
+                opacity(0xff8190a8, lock),
             );
+        }
+        if caret > 0. {
+            self.icon(
+                Icon::CaretDown,
+                R::new(r.x + r.w - 24., mid - 3., 11., 6.),
+                opacity(MUTED, caret),
+            );
+        }
+        if !locked {
+            self.hitbox(r, Action::Select(choice));
         }
     }
     fn caption(&mut self, m: &Dashboard) {
         self.fill(R::new(0., 0., W, H), 0., BG);
-        self.fill(R::new(0., 0., W, 36.), 0., BAR);
-        self.shapes.push(Shape::AppIcon(R::new(7., 5., 24., 24.)));
-        self.shapes.push(Shape::Text(
-            R::new(47., 0., W - 94., 35.),
-            "HARVESTER".into(),
-            12.6,
-            Align::Center,
+        self.border(R::new(0., 0., W, H), 13., 0xff343c49, 1.);
+        self.art(Art::Logo, R::new(18., 12., 19., 23.));
+        self.text(
+            R::new(45., 1., 142., 43.),
+            "HARVESTER",
+            15.,
+            ExtraBold,
             TEXT,
-            true,
-        ));
-        for (x, kind, action) in [
-            (W - 56., Icon::Minimize, Action::Minimize),
-            (W - 28., Icon::Close, Action::Close),
-        ] {
-            let r = R::new(x, 0., 28., 34.);
-            self.icon(kind, R::new(x + 5., 7., 19., 19.), CYAN);
-            self.hitbox(r, action);
-        }
-        let gap = 5.;
-        let width = (W - 32. - 3. * gap) / 4.;
-        let mut x = 16.;
-        for (tab, icon) in [
-            (Tab::Home, Icon::Home),
-            (Tab::Settings, Icon::Gear),
-            (Tab::Statistics, Icon::Statistics),
-            (Tab::Activity, Icon::Log),
-        ] {
+            (Left, 1.1),
+        );
+        self.label(
+            R::new(156., 1., 58., 43.),
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            11.,
+            Medium,
+            MUTED,
+        );
+        self.fill(R::new(359., 22., 13., 1.5), 0., MUTED);
+        self.icon(Icon::X, R::new(400., 16., 13., 13.), MUTED);
+        self.hitbox(R::new(345., 0., 40., 44.), Action::Minimize);
+        self.hitbox(R::new(385., 0., 51., 44.), Action::Close);
+        self.fill(R::new(0., 87., W, 1.), 0., 0xff28303d);
+        for (tab, (x, w)) in Tab::ALL.into_iter().zip(TABS) {
             let active = m.tab == tab;
-            let r = R::new(x, 66., width, 44.);
-            self.fill(r, 8., if active { ROW } else { CARD });
-            self.icon(
-                icon,
-                R::new(x + 9., 78., 18., 18.),
-                if active { CYAN } else { MUTED },
-            );
-            self.text(
-                R::new(x + 30., 66., width - 32., 44.),
+            let color = if active { TEAL } else { MUTED };
+            let (icon, rect) = match tab {
+                Tab::Home => (
+                    if active { Icon::HouseFill } else { Icon::House },
+                    R::new(28., 56., 17.28, 18.),
+                ),
+                Tab::Settings => (Icon::SlidersHorizontal, R::new(119., 58., 18., 15.)),
+                Tab::Statistics => (Icon::ChartBar, R::new(222., 57., 18., 16.)),
+                Tab::Activity => (Icon::ListBullets, R::new(333., 58., 18., 14.25)),
+            };
+            self.icon(icon, rect, color);
+            let inset = if tab == Tab::Home { 37. } else { 36. };
+            self.label(
+                R::new(x + inset, 44., w - inset + 2., 42.),
                 tab.name(),
-                12.5,
-                Align::Left,
-                if active { TEXT } else { MUTED },
-            );
-            self.hitbox(r, Action::Tab(tab));
-            x += width + gap;
-        }
-        let indicator = 16. + m.motion.tab.value(self.now) * (width + gap);
-        self.fill(R::new(indicator + 9., 106., width - 18., 2.5), 1.25, CYAN);
-        self.fill(R::new(16., 122., W - 32., H - 130.), 12., CARD);
-    }
-    fn home(&mut self, m: &Dashboard) {
-        for (i, (label, value, pick)) in [
-            (
-                "Search mode",
-                if m.cfg.stay_visible {
-                    "Visible"
-                } else {
-                    "Hidden"
-                },
-                Choice::Mode,
-            ),
-            (
-                "Match rule",
-                if m.cfg.require == "either" {
-                    "Either resource"
-                } else {
-                    "Both resources"
-                },
-                Choice::Rule,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = 137. + i as f32 * 34.;
-            self.text(R::new(31., y, 190., 26.), label, 13., Align::Left, MUTED);
-            self.picker(m, R::new(W - 179., y, 147., 26.), value, pick);
-        }
-        let (guide, button) = if m.game.is_none() {
-            (
-                "Choose your game window in Settings first.",
-                "CHOOSE GAME WINDOW",
-            )
-        } else if m.cfg.auto_attack || m.cfg.auto_wall_upgrades {
-            ("Start with Home Village open in the game.", "START")
-        } else {
-            (m.cfg.window_title.as_str(), "START")
-        };
-        self.text(
-            R::new(31., 206., W - 62., 24.),
-            guide,
-            12.5,
-            Align::Left,
-            DIM,
-        );
-        self.slider(m, 240., "Minimum gold", Field::Gold, m.cfg.min_gold);
-        self.slider(m, 283., "Minimum elixir", Field::Elixir, m.cfg.min_elixir);
-        self.toggle(
-            m,
-            R::new(30., 330., 164., 32.),
-            "Auto Attack",
-            m.cfg.auto_attack,
-            Action::AutoAttack,
-        );
-        self.toggle(
-            m,
-            R::new(200., 330., W - 230., 32.),
-            "Auto Wall Upgrades",
-            m.cfg.auto_wall_upgrades,
-            Action::AutoWalls,
-        );
-        self.text(
-            R::new(31., 363., 162., 18.),
-            "Attack type",
-            12.,
-            Align::Left,
-            MUTED,
-        );
-        self.picker(
-            m,
-            R::new(30., 381., 164., 25.),
-            m.cfg.attack_type.label(),
-            Choice::AttackType,
-        );
-        let threshold = R::new(200., 381., W - 230., 25.);
-        self.text(
-            R::new(threshold.x + 1., 363., threshold.w - 2., 18.),
-            "Wall trigger (% full)",
-            12.,
-            Align::Left,
-            MUTED,
-        );
-        self.fill(threshold, 3., INPUT);
-        self.text(
-            R::new(W - 114., threshold.y, 78., threshold.h),
-            m.cfg.wall_storage_percent.to_string(),
-            13.,
-            Align::Right,
-            if m.busy() { DIM } else { CYAN },
-        );
-        if !m.busy() {
-            self.hitbox(threshold, Action::Edit(Field::WallStorage));
-        }
-        if m.searching() {
-            self.button(
-                m,
-                R::new(30., 411., 254., 32.),
-                m.main_button(),
-                Action::Start,
-                true,
-                true,
-            );
-            self.button(
-                m,
-                R::new(294., 411., W - 324., 32.),
-                "STOP",
-                Action::Stop,
-                false,
-                true,
-            );
-        } else {
-            self.button(
-                m,
-                R::new(30., 411., W - 60., 32.),
-                button,
-                Action::Start,
-                true,
-                !m.busy(),
-            );
-        }
-        let has_note = !m.note.is_empty()
-            && matches!(
-                m.status.as_str(),
-                "Paused" | "Running" | "Save failed" | "Needs attention" | "Check settings"
-            );
-        if has_note {
-            let r = R::new(32., 444., W - 64., 19.);
-            self.text(r, &m.note, 12., Align::Center, MUTED);
-            self.hitbox(r, Action::Tab(Tab::Activity));
-        } else {
-            self.text(
-                R::new(31., 444., W - 62., 19.),
-                "CURRENT SESSION",
-                12.5,
-                Align::Center,
-                CYAN,
-            );
-        }
-        self.fill(R::new(30., 464., W - 60., 102.), 10., INSET);
-        for (i, (label, v, color)) in [
-            (
-                "GOLD",
-                m.gold.map(format_number).unwrap_or_else(|| "0".into()),
-                0xffffd953,
-            ),
-            (
-                "ELIXIR",
-                m.elixir.map(format_number).unwrap_or_else(|| "0".into()),
-                0xfff643c2,
-            ),
-            ("BASES SKIPPED", m.skips.to_string(), CYAN),
-            ("STATUS", m.status.clone(), CYAN),
-            ("TIME ELAPSED", m.time_label(), MUTED),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = 467. + i as f32 * 19.;
-            self.text(R::new(46., y, 150., 20.), label, 12.3, Align::Left, TEXT);
-            self.text(R::new(180., y, W - 228., 20.), v, 12.6, Align::Right, color);
-        }
-        self.hitbox(R::new(30., 524., W - 60., 19.), Action::Tab(Tab::Activity));
-    }
-    fn settings(&mut self, m: &Dashboard) {
-        self.toggle(
-            m,
-            R::new(31., 195., W - 62., 26.),
-            "Instant Replay · last 30 seconds",
-            m.cfg.instant_replay,
-            Action::Replay,
-        );
-        self.text(
-            R::new(34., 139., 102., 26.),
-            "Game window",
-            13.,
-            Align::Left,
-            MUTED,
-        );
-        self.picker(
-            m,
-            R::new(141., 139., W - 173., 26.),
-            if m.game.is_some() {
-                &m.cfg.window_title
-            } else {
-                "Choose window…"
-            },
-            Choice::Window,
-        );
-        self.text(
-            R::new(32., 173., W - 64., 21.),
-            if m.game.is_none() {
-                "Open the game, then choose its window above."
-            } else {
-                "Next is detected automatically in the selected window."
-            },
-            12.5,
-            Align::Left,
-            if m.game.is_none() { CYAN } else { MUTED },
-        );
-        self.button(
-            m,
-            R::new(31., 264., W - 62., 32.),
-            if m.testing() {
-                "Testing…"
-            } else {
-                "Test OCR"
-            },
-            Action::Test,
-            false,
-            !m.busy(),
-        );
-        self.text(
-            R::new(34., 226., 190., 25.),
-            "OCR backend",
-            13.,
-            Align::Left,
-            MUTED,
-        );
-        self.picker(
-            m,
-            R::new(W - 179., 225., 147., 26.),
-            match m.cfg.ocr_backend.as_str() {
-                "gpu" => "DirectML GPU",
-                "cpu" => "CPU",
-                _ => "Automatic",
-            },
-            Choice::Backend,
-        );
-        self.toggle(
-            m,
-            R::new(31., 311., W - 62., 38.),
-            "Attack progress bases (ignore loot minimums)",
-            m.cfg.stop_on_progress_base,
-            Action::Progress,
-        );
-        self.field_row(
-            m,
-            355.,
-            "Attack speed (click delay)",
-            format!("{} ms", m.cfg.attack_click_delay_ms),
-            Field::AttackDelay,
-        );
-        self.field_row(
-            m,
-            398.,
-            "Maximum skips",
-            format_number(m.cfg.max_skips),
-            Field::Skips,
-        );
-        self.field_row(
-            m,
-            441.,
-            "Read stability timeout",
-            format!("{} s", m.cfg.stable_timeout),
-            Field::Timeout,
-        );
-        self.field_row(
-            m,
-            484.,
-            "Loot detection timeout",
-            format!("{} s", m.cfg.panel_timeout),
-            Field::PanelTimeout,
-        );
-        self.text(
-            R::new(32., 524., W - 64., 25.),
-            if m.busy() && !m.testing() {
-                "Stop the session to change settings."
-            } else {
-                &m.note
-            },
-            12.,
-            Align::Left,
-            CYAN,
-        );
-    }
-    fn statistics(&mut self, m: &Dashboard) {
-        self.text(
-            R::new(34., 149., W - 68., 30.),
-            "Lifetime statistics",
-            22.,
-            Align::Left,
-            TEXT,
-        );
-        self.text(
-            R::new(34., 183., W - 68., 22.),
-            "Home Village",
-            13.,
-            Align::Left,
-            MUTED,
-        );
-        if let Some(message) = &m.stats_error {
-            for (i, line) in wrapped(message, 50).into_iter().enumerate() {
-                self.text(
-                    R::new(34., 230. + i as f32 * 22., W - 68., 22.),
-                    line,
-                    13.,
-                    Align::Left,
-                    MUTED,
-                );
-            }
-            return;
-        }
-        let s = m.statistics;
-        if s.unreadable_attacks > 0 {
-            self.text(
-                R::new(34., 530., W - 68., 23.),
-                format!("Attacks with unreadable loot: {}", s.unreadable_attacks),
-                12.,
-                Align::Left,
-                MUTED,
-            );
-        }
-        let minutes = s.active_ms / 60000;
-        let time = if minutes == 0 {
-            format!("{}s", s.active_ms / 1000)
-        } else if minutes < 60 {
-            format!("{minutes}m")
-        } else {
-            format!("{}h {:02}m", minutes / 60, minutes % 60)
-        };
-        for (i, (label, value, color)) in [
-            ("Gold collected", format_number(s.gold), 0xffffd34f),
-            ("Elixir collected", format_number(s.elixir), 0xffff78df),
-            (
-                "Dark elixir collected",
-                format_number(s.dark_elixir),
-                0xffc49de7,
-            ),
-            ("Total attacks", format_number(s.attacks), CYAN),
-            ("Active runtime", time, TEXT),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = 229. + i as f32 * 58.;
-            self.fill(R::new(32., y + 45., W - 64., 1.), 0., EDGE);
-            self.text(R::new(34., y, 186., 40.), label, 14., Align::Left, TEXT);
-            self.text(
-                R::new(223., y, W - 257., 40.),
-                value,
-                16.,
-                Align::Right,
+                13.,
+                if active { Bold } else { SemiBold },
                 color,
             );
+            self.hitbox(R::new(x, 44., w, 44.), Action::Tab(tab));
         }
+        let cursor = m.motion.tab.value(self.now).clamp(0., 3.);
+        let (x, w) = TABS[cursor.floor() as usize];
+        let (next_x, next_w) = TABS[cursor.ceil() as usize];
+        self.fill(
+            R::new(
+                x + (next_x - x) * cursor.fract(),
+                85.,
+                w + (next_w - w) * cursor.fract(),
+                3.,
+            ),
+            1.5,
+            TEAL,
+        );
     }
-    fn activity(&mut self, m: &Dashboard) {
-        if m.has_replays {
-            self.button(
-                m,
-                R::new(W - 242., 139., 132., 26.),
-                "Open replays folder",
-                Action::OpenReplays,
-                false,
-                true,
-            );
-        }
-        self.text(
-            R::new(32., 140., 200., 28.),
-            "SESSION ACTIVITY",
-            12.5,
-            Align::Left,
-            CYAN,
-        );
-        self.button(
-            m,
-            R::new(W - 105., 139., 73., 26.),
-            "Clear",
-            Action::Clear,
-            false,
-            !m.history.is_empty(),
-        );
-        self.fill(R::new(30., 183., W - 60., 376.), 9., INSET);
-        if m.history.is_empty() {
-            self.text(
-                R::new(45., 201., W - 90., 27.),
-                "No session events yet.",
-                13.,
-                Align::Left,
-                MUTED,
-            );
-            return;
-        }
-        let mut y = 193.;
-        for (time, entry) in m.history.iter().skip(m.scroll) {
-            let lines = wrapped(entry, 46);
-            self.text(R::new(41., y, 49., 22.), time, 12., Align::Left, CYAN);
-            for line in lines {
-                if y > 525. {
-                    return;
-                }
-                self.text(R::new(93., y, W - 143., 22.), line, 13., Align::Left, TEXT);
-                y += 20.;
+    fn feedback(&mut self, m: &Dashboard) {
+        // Feedback is painted last. Keep editor controls on their panel's fade
+        // even when Tab or the pointer reaches them during the opening delay.
+        let visibility = |action| {
+            if m.edit.is_some() && matches!(action, Action::Save | Action::Dismiss) {
+                m.motion.editor(self.now)
+            } else {
+                1.
             }
-            y += 7.;
-            if y > 527. {
-                break;
+        };
+        for &(r, action) in &self.hits {
+            if (r.w == W && r.h == H) || matches!(action, Action::Slider(_)) {
+                continue;
             }
-            self.fill(R::new(44., y, W - 88., 1.), 0., EDGE);
-            y += 6.;
+            let (hover, press) = m.motion.highlight(action, self.now);
+            let highlight = if matches!(action, Action::Save | Action::Start) {
+                hover * 0.05 * (1. - press)
+            } else {
+                hover * 0.06 + press * 0.12
+            };
+            let highlight = highlight * visibility(action);
+            if highlight > 0. {
+                let tint = if action == Action::Close {
+                    0xffff6969
+                } else {
+                    0xffdbffff
+                };
+                self.shapes
+                    .push(Shape::Fill(r, 7., opacity(tint, highlight)));
+            }
+        }
+        if let Some(f) = m.focused
+            && !matches!(f, Action::Slider(_))
+            && let Some(&(r, _)) = self.hits.iter().find(|(_, a)| *a == f)
+            && r.w != W
+        {
+            self.border(r, 7., opacity(FOCUS, visibility(f)), 2.);
         }
     }
 }
-fn wrapped(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
-            lines.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-pub const EDIT_RECT: Rect = R::new(53., 266., W - 106., 31.);
+
 pub fn render(m: &Dashboard) -> View {
-    let mut v = View::new();
+    render_at(m, Instant::now())
+}
+
+pub(super) fn render_at(m: &Dashboard, now: Instant) -> View {
+    let mut v = View {
+        shapes: Vec::with_capacity(90),
+        hits: Vec::with_capacity(20),
+        now,
+    };
     v.caption(m);
     match m.tab {
         Tab::Home => v.home(m),
@@ -674,117 +340,14 @@ pub fn render(m: &Dashboard) -> View {
         Tab::Activity => v.activity(m),
     }
     if let Some(p) = &m.popup {
-        let anchor = v
-            .hits
-            .iter()
-            .find(|(_, a)| *a == Action::Select(p.choice))
-            .map(|(r, _)| *r)
-            .unwrap_or_default();
-        v.hits.clear();
-        v.hitbox(R::new(0., 0., W, H), Action::Dismiss);
-        let width = if p.choice == Choice::Window {
-            W - 92.
-        } else {
-            anchor.w
-        };
-        let x = anchor.x.min(W - width - 28.);
-        let y = anchor.y + anchor.h + 3.;
-        let n = p.options.len().min(6);
-        let panel = R::new(x, y, width, n as f32 * 28. + 6.);
-        v.fill(panel, 5., 0xff252627);
-        v.border(panel, 5., 0xff414647, 1.);
-        for (j, item) in p.options.iter().enumerate().skip(p.offset).take(n) {
-            let r = R::new(
-                x + 3.,
-                y + 3. + (j - p.offset) as f32 * 28.,
-                width - 6.,
-                28.,
-            );
-            if j == p.highlighted {
-                v.fill(r, 3., 0xff264144);
-            }
-            v.text(
-                R::new(r.x + 4., r.y, r.w - 8., r.h),
-                item,
-                12.5,
-                Align::Left,
-                if j == p.highlighted { CYAN } else { TEXT },
-            );
-            v.hitbox(r, Action::Option(j));
-        }
+        v.popup(p, m);
     }
-    if let Some(field) = m.edit {
-        v.hits.clear();
-        v.fill(R::new(0., 36., W, H - 36.), 0., 0xa6000000);
-        v.fill(R::new(35., 209., W - 70., 183.), 10., ROW);
-        v.border(R::new(35., 209., W - 70., 183.), 10., EDGE, 1.);
-        v.text(
-            R::new(52., 222., W - 104., 30.),
-            field.name(),
-            15.,
-            Align::Left,
-            TEXT,
-        );
-        if let Some(e) = &m.edit_error {
-            v.text(
-                R::new(52., 303., W - 104., 24.),
-                e,
-                12.,
-                Align::Left,
-                0xffffac85,
-            );
-        }
-        v.button(
-            m,
-            R::new(52., 342., 148., 31.),
-            "Cancel",
-            Action::Dismiss,
-            false,
-            true,
-        );
-        v.button(
-            m,
-            R::new(212., 342., W - 264., 31.),
-            "Save",
-            Action::Save,
-            true,
-            true,
-        );
+    if let Some(f) = m.edit.or(m.exiting_edit) {
+        v.editor(m, f);
     }
-    if let Some(f) = m.focused
-        && let Some((r, _)) = v.hits.iter().find(|(_, a)| *a == f)
-    {
-        v.border(*r, 4., 0xff4f9094, 1.);
-    }
-    for &(r, action) in &v.hits {
-        if r.w == W && r.h == H {
-            continue;
-        }
-        let (hover, press) = m.motion.highlight(action, v.now);
-        let alpha = (hover * 22. + press * 46.) as u32;
-        if alpha > 0 {
-            v.shapes
-                .push(Shape::Fill(r, 4., (alpha << 24) | 0x00dbffff));
-        }
-    }
+    v.feedback(m);
     v
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use harvester::config::Config;
-
-    #[test]
-    fn settings_exposes_and_saves_attack_delay_before_window_selection() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let file = dir.path().join("config.json");
-        let mut model = Dashboard::new(Config::default(), file.clone(), crate::gui::Fonts::new()?);
-        let view = render(&model);
-        assert_eq!(view.hit(330., 373.), Some(Action::Edit(Field::AttackDelay)));
-        assert_eq!(view.hit(330., 329.), Some(Action::Progress));
-        model.apply_text(Field::AttackDelay, "250")?;
-        assert_eq!(Config::load(&file)?.attack_click_delay_ms, 250);
-        Ok(())
-    }
-}
+mod tests;

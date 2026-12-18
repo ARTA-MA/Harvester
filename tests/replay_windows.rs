@@ -58,7 +58,14 @@ fn window(app: &Child) -> Result<HWND> {
         thread::sleep(Duration::from_millis(80));
     }
 }
-fn click(hwnd: HWND, x: i32, y: i32) {
+// Centres of the 436 x 584 dashboard controls. Start and Start again share a target.
+const HOME_TAB: (i32, i32) = (62, 66);
+const SETTINGS_TAB: (i32, i32) = (159, 66);
+const INSTANT_REPLAY: (i32, i32) = (388, 214);
+const START: (i32, i32) = (218, 545);
+const STOP: (i32, i32) = (352, 545);
+
+fn click(hwnd: HWND, (x, y): (i32, i32)) {
     let mut rect = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut rect);
@@ -68,7 +75,8 @@ fn click(hwnd: HWND, x: i32, y: i32) {
         SendMessageW(hwnd, WM_LBUTTONDOWN, 1, point as isize);
         SendMessageW(hwnd, WM_LBUTTONUP, 0, point as isize);
     }
-    thread::sleep(Duration::from_millis(100));
+    // Allow the 180 ms tab indicator movement and the next paint to settle.
+    thread::sleep(Duration::from_millis(220));
 }
 fn bundles(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(dir)
@@ -116,14 +124,14 @@ fn gameplay_failure_saves_gpu_replay() -> Result<()> {
     let hwnd = window(&dashboard.0)?;
     thread::sleep(Duration::from_millis(500));
     let folder = tmp.path().join("replays");
-    click(hwnd, 160, 86);
-    click(hwnd, 245, 207);
+    click(hwnd, SETTINGS_TAB);
+    click(hwnd, INSTANT_REPLAY);
     ensure!(
         Config::load(&path)?.instant_replay,
         "Settings did not enable replay"
     );
-    click(hwnd, 58, 85);
-    click(hwnd, 166, 425);
+    click(hwnd, HOME_TAB);
+    click(hwnd, START);
     for count in 1..=2 {
         let began = Instant::now();
         let zip_path = loop {
@@ -201,7 +209,7 @@ fn gameplay_failure_saves_gpu_replay() -> Result<()> {
             "Timeline mismatch {stream} / {trigger}"
         );
         if count == 1 {
-            click(hwnd, 335, 425);
+            click(hwnd, STOP);
             // Use only the owned game and dashboard for occlusion and resize checks.
             unsafe {
                 SetWindowPos(
@@ -232,11 +240,11 @@ fn gameplay_failure_saves_gpu_replay() -> Result<()> {
                 bundles(&folder).len() == 1,
                 "Manual Stop created another replay"
             );
-            click(hwnd, 166, 425);
+            click(hwnd, START);
         }
     }
-    click(hwnd, 160, 86);
-    click(hwnd, 245, 207);
+    click(hwnd, SETTINGS_TAB);
+    click(hwnd, INSTANT_REPLAY);
     ensure!(
         !Config::load(&path)?.instant_replay,
         "Could not turn replay off while paused"

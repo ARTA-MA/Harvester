@@ -37,20 +37,37 @@ impl Slot {
         [f.bgr[i], f.bgr[i + 1], f.bgr[i + 2]]
     }
 
-    fn faded(self, f: &Frame) -> bool {
-        let mut grey = 0;
+    fn colored_samples(self, f: &Frame, contrast: u8) -> (usize, usize) {
+        let mut colored = 0;
+        let mut green_highlights = 0;
         for y in 0..12 {
             for x in 0..14 {
                 let p = self.sample(f, f64::from(x - 7) * 0.045, f64::from(y - 6) * 0.045);
-                if p.iter().max().unwrap() - p.iter().min().unwrap() < 16 {
-                    grey += 1;
+                if p.iter().max().unwrap() - p.iter().min().unwrap() >= contrast {
+                    colored += 1;
+                    green_highlights += usize::from(p[1] > 70);
                 }
             }
         }
-        grey >= 144
+        (colored, green_highlights)
+    }
+
+    fn faded(self, f: &Frame) -> bool {
+        self.colored_samples(f, 16).0 <= 24
+    }
+
+    fn hero_colored(self, f: &Frame) -> bool {
+        // Pet icons and compression can tint a grey portrait. Damage flashes
+        // are strongly red across the whole card, including the highlights.
+        let (colored, green_highlights) = self.colored_samples(f, 35);
+        colored >= 35 && green_highlights >= 12
     }
 
     fn health(self, f: &Frame) -> bool {
+        self.health_meter(f, false)
+    }
+
+    fn health_meter(self, f: &Frame, deployed: bool) -> bool {
         // A real meter has a horizontal strip of one fill color between dark
         // rims. Scenery behind an undeployed card can be just as green.
         let pixel = |col: i32, row: i32| {
@@ -69,12 +86,17 @@ impl Slot {
                 .count()
                 >= 17
         };
+        let required = if deployed { 2 } else { 5 };
         (-79..=-44).any(|row| {
             let mut anchor = [0u8; 3];
             let mut length = 0;
             for col in 0..24 {
                 let color @ [b, g, r] = pixel(col, row);
-                if g <= 115 || g.saturating_sub(r) <= 54 || g.saturating_sub(b) <= 68 {
+                let green = g > 115 && g.saturating_sub(r) > 54 && g.saturating_sub(b) > 68;
+                // A deployed hero's remaining fill may be short, yellow or red.
+                // Keep the stricter green strip for confirming initial placement.
+                let low = deployed && col < 12 && r > 140 && r.saturating_sub(b) > 80;
+                if !green && !low {
                     length = 0;
                     continue;
                 }
@@ -88,7 +110,7 @@ impl Slot {
                     length = 0;
                 }
                 length += 1;
-                if length >= 5 {
+                if length >= required {
                     return (1..=10).any(|dy| dark_rim(row - dy))
                         && (1..=10).any(|dy| dark_rim(row + dy));
                 }
@@ -171,6 +193,11 @@ fn hero_slots(frame: &Frame) -> Vec<Slot> {
             continue;
         }
         let y = top + badge.y;
+        // A troop count beneath the purple Boost Heroes banner can look like
+        // a level badge. Real badges sit at the bottom of the deployment bar.
+        if y + badge.height < frame.height * 96 / 100 {
+            continue;
+        }
         let mut white = 0;
         for row in y..y + badge.height {
             let start = (row * frame.width + badge.x) * 3;
@@ -323,8 +350,7 @@ enum Stage {
     Ready,
     SelectionSent,
     PlacementSent,
-    Deployed,
-    AbilitySent(u8),
+    Deployed(AbilityWatch),
     Finished,
 }
 
@@ -384,15 +410,15 @@ impl Roster {
 
 fn battle_frame(io: &mut impl HomeIo, session: &AttackSession) -> Result<Option<Frame>> {
     let frame = io.frame()?;
-    if battle_hud(&frame) {
-        session.verify_opponent(&frame)?;
-        return Ok(Some(frame));
+    if return_button(&frame).is_some() {
+        return Ok(None);
     }
     ensure!(
-        return_button(&frame).is_some(),
+        battle_hud(&frame) && super::next_button(&frame).is_none(),
         "Battle controls disappeared during support deployment"
     );
-    Ok(None)
+    session.verify_opponent(&frame)?;
+    Ok(Some(frame))
 }
 
 fn observe_support(
@@ -491,25 +517,32 @@ pub(super) fn deploy_units(
         "No verified support deployment positions"
     );
     prepare(io, session, &frame)?;
-    let units = session.support.units.as_mut().unwrap();
+    let units = session.support.units.as_ref().unwrap();
     let count = units.len();
-    if units
-        .iter()
-        .any(|u| u.kind == Kind::Hero && u.stage != Stage::Finished)
-    {
+    if units.iter().any(|u| u.kind == Kind::Hero) {
         io.step("Auto Attack / deploy all heroes");
-        let mut placements = Vec::new();
-        for (i, u) in units
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, u)| u.kind == Kind::Hero)
-        {
-            if u.stage == Stage::Ready && !u.placed(&frame) {
-                u.stage = Stage::PlacementSent;
-                placements.extend([u.slot.center, points[spread(i, count, points.len())]]);
+        for i in 0..count {
+            let unit = session.support.units.as_ref().unwrap()[i];
+            if unit.kind != Kind::Hero || unit.stage != Stage::Ready || unit.placed(&frame) {
+                continue;
+            }
+            session.support.units.as_mut().unwrap()[i].stage = Stage::PlacementSent;
+            io.sequential_drops(&[unit.slot.center, points[spread(i, count, points.len())]])?;
+            // Paced card/ground pairs can take several seconds each. Observe
+            // deployed heroes between pairs without interrupting a selection.
+            if io.deployment_batch(2) == 1 {
+                let Some(next) = battle_frame(io, session)? else {
+                    return Ok(None);
+                };
+                frame = next;
+                for u in session.support.units.as_mut().unwrap() {
+                    if u.kind == Kind::Hero && u.stage == Stage::PlacementSent && u.placed(&frame) {
+                        u.stage = Stage::Deployed(AbilityWatch::new());
+                    }
+                }
+                watch_heroes(io, session, &frame)?;
             }
         }
-        io.sequential_drops(&placements)?;
         let units = session.support.units.as_ref().unwrap();
         let Some(next) = observe_support(io, session, Duration::from_millis(125), |f| {
             units
@@ -560,7 +593,7 @@ pub(super) fn deploy_units(
         }
         for u in session.support.units.as_mut().unwrap().iter_mut() {
             if u.kind == Kind::Hero && u.needs_placement() {
-                u.stage = Stage::Deployed;
+                u.stage = Stage::Deployed(AbilityWatch::new());
             }
         }
         return activate_heroes(io, session, points, frame);
@@ -637,64 +670,153 @@ fn deploy_siege(
     Ok(Some(frame))
 }
 
-#[derive(Clone, Copy)]
-struct AbilityWatch {
-    faded_since: Option<Instant>,
-    ready: u8,
-    since: Instant,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbilityState {
+    Initial,
+    Sent(u8),
+    Unverified,
+    Cooldown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+// Lives on the deployed hero for the entire battle, including pauses. Attempts
+// count clicks on one continuously ready portrait, never uses per battle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AbilityWatch {
+    state: AbilityState,
+    since: Instant,
+    faded_since: Option<Instant>,
+    ready_since: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AbilityAction {
     Watch,
-    Tap(Stage),
-    Spent,
+    Tap,
+    Idle,
     Unverified,
 }
 
 impl AbilityWatch {
     fn new() -> Self {
         Self {
-            faded_since: None,
-            ready: 0,
+            state: AbilityState::Initial,
             since: Instant::now(),
+            faded_since: None,
+            ready_since: None,
         }
     }
-    fn observe(&mut self, stage: Stage, faded: bool, healthy: bool, now: Instant) -> AbilityAction {
-        // A placement flash or a stale capture can briefly grey a ready card.
-        if faded {
-            let since = self.faded_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_millis(220) {
-                return AbilityAction::Spent;
+
+    fn observe(&mut self, colored: bool, healthy: bool, now: Instant) -> AbilityAction {
+        // Ignore short placement fades and damage flashes on a grey portrait.
+        const STABLE: Duration = Duration::from_millis(220);
+        if !colored {
+            let faded = *self.faded_since.get_or_insert(now);
+            if now.duration_since(faded) >= STABLE {
+                self.state = AbilityState::Cooldown;
             }
         } else {
             self.faded_since = None;
         }
-        self.ready = if !faded && healthy {
-            self.ready.saturating_add(1)
-        } else {
-            0
-        };
         let elapsed = now.saturating_duration_since(self.since);
-        match stage {
-            Stage::Deployed if self.ready > 0 => return AbilityAction::Tap(Stage::AbilitySent(1)),
-            Stage::AbilitySent(n)
-                if n < 3 && self.ready >= 2 && elapsed >= Duration::from_millis(650) =>
-            {
-                return AbilityAction::Tap(Stage::AbilitySent(n + 1));
+        if colored && healthy {
+            let ready = *self.ready_since.get_or_insert(now);
+            let stable = now.duration_since(ready) >= STABLE;
+            let attempt = match self.state {
+                AbilityState::Initial => Some(1),
+                AbilityState::Cooldown if stable => Some(1),
+                AbilityState::Sent(n)
+                    if n < 3 && stable && elapsed >= Duration::from_millis(650) =>
+                {
+                    Some(n + 1)
+                }
+                _ => None,
+            };
+            if let Some(n) = attempt {
+                self.state = AbilityState::Sent(n);
+                self.since = now;
+                self.ready_since = None;
+                return AbilityAction::Tap;
             }
-            _ => {}
-        }
-        if elapsed >= Duration::from_millis(3000) {
-            AbilityAction::Unverified
         } else {
-            AbilityAction::Watch
+            self.ready_since = None;
+        }
+        match self.state {
+            AbilityState::Cooldown | AbilityState::Unverified => AbilityAction::Idle,
+            AbilityState::Sent(n) if n < 3 && colored && healthy => AbilityAction::Watch,
+            _ if elapsed >= Duration::from_secs(3) => {
+                // A late first health bar can still qualify. A card we already
+                // clicked must first show a real fade to get another retry budget.
+                self.state = if self.state == AbilityState::Initial {
+                    AbilityState::Cooldown
+                } else {
+                    AbilityState::Unverified
+                };
+                AbilityAction::Unverified
+            }
+            _ => AbilityAction::Watch,
         }
     }
 }
 
-// Each hero has its own retry budget and animation deadline. Only an invalid
-// battle or an interrupted session should propagate out of ability handling.
+fn check_ability(
+    io: &mut dyn HomeIo,
+    session: &mut AttackSession,
+    i: usize,
+    frame: &Frame,
+) -> Result<AbilityAction> {
+    let unit = &mut session.support.units.as_mut().unwrap()[i];
+    let (Kind::Hero, Stage::Deployed(watch)) = (unit.kind, &mut unit.stage) else {
+        return Ok(AbilityAction::Idle);
+    };
+    let slot = unit.slot;
+    let colored = slot.hero_colored(frame);
+    let previous = *watch;
+    let healthy = colored && slot.health_meter(frame, true);
+    let action = watch.observe(colored, healthy, Instant::now());
+    match action {
+        AbilityAction::Tap => {
+            let opponent = session
+                .opponent
+                .as_ref()
+                .context("Missing the qualifying opponent")?;
+            let sent = io.tap_ability(slot.center, &|f| {
+                return_button(f).is_none()
+                    && battle_hud(f)
+                    && super::next_button(f).is_none()
+                    && opponent.verify(f).is_ok()
+                    && slot.hero_colored(f)
+                    && slot.health_meter(f, true)
+            })?;
+            if !sent {
+                *watch = previous;
+                watch.ready_since = None;
+                return Ok(AbilityAction::Idle);
+            }
+            watch.since = Instant::now();
+        }
+        AbilityAction::Unverified => io.progress(format!(
+            "Auto Attack / hero card {} ability unverified, continuing to monitor",
+            i + 1
+        )),
+        _ => {}
+    }
+    Ok(action)
+}
+
+pub(super) fn watch_heroes(
+    io: &mut dyn HomeIo,
+    session: &mut AttackSession,
+    frame: &Frame,
+) -> Result<()> {
+    // Use a fresh, verified frame for each ability click.
+    for i in 0..session.support.units.as_ref().map_or(0, Vec::len) {
+        if check_ability(io, session, i, frame)? == AbilityAction::Tap {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn activate_heroes(
     io: &mut impl HomeIo,
     session: &mut AttackSession,
@@ -702,36 +824,13 @@ fn activate_heroes(
     mut frame: Frame,
 ) -> Result<Option<Frame>> {
     io.step("Auto Attack / activate deployed heroes");
-    let mut watches = vec![AbilityWatch::new(); session.support.units.as_ref().unwrap().len()];
+    let count = session.support.units.as_ref().unwrap().len();
     let mut siege_pending = true;
     loop {
         let mut waiting = false;
-        for (i, watch) in watches.iter_mut().enumerate() {
-            let unit = session.support.units.as_ref().unwrap()[i];
-            if unit.kind != Kind::Hero || unit.stage == Stage::Finished {
-                continue;
-            }
-            let action = watch.observe(
-                unit.stage,
-                unit.slot.faded(&frame),
-                unit.slot.health(&frame),
-                Instant::now(),
-            );
-            match action {
-                AbilityAction::Spent | AbilityAction::Unverified => {
-                    session.support.units.as_mut().unwrap()[i].stage = Stage::Finished;
-                    if action == AbilityAction::Unverified {
-                        io.progress(format!(
-                            "Auto Attack / hero card {} ability unverified; continuing battle",
-                            i + 1
-                        ));
-                    }
-                }
-                AbilityAction::Tap(stage) => {
-                    session.support.units.as_mut().unwrap()[i].stage = stage;
-                    io.tap_ability(unit.slot.center)?;
-                    watch.ready = 0;
-                    watch.since = Instant::now();
+        for i in 0..count {
+            match check_ability(io, session, i, &frame)? {
+                AbilityAction::Tap => {
                     let Some(observed) = battle_frame(io, session)? else {
                         return Ok(None);
                     };
@@ -739,10 +838,10 @@ fn activate_heroes(
                     waiting = true;
                 }
                 AbilityAction::Watch => waiting = true,
+                AbilityAction::Idle | AbilityAction::Unverified => {}
             }
         }
-        // Start siege after the first hero activation pass, before waiting on any
-        // animation or retry. Its own selection and placement remain indivisible.
+        // Keep siege selection and placement together, ahead of any retry.
         if siege_pending {
             let Some(next) = deploy_siege(io, session, points, frame)? else {
                 return Ok(None);
@@ -1015,46 +1114,104 @@ mod tests {
     }
 
     #[test]
-    fn ability_retries_only_a_still_ready_hero_and_times_out_individually() {
+    fn troop_count_below_boost_banner_is_not_a_hero() {
+        let scout = frame("false-hero", 1920, 565, 850);
+        assert!(unit_slots(&scout, Kind::Hero).is_empty());
+    }
+
+    #[test]
+    fn a_flash_cannot_reset_the_retry_budget_but_a_recharge_can() {
+        use AbilityAction::*;
         let mut watch = AbilityWatch::new();
-        let now = watch.since;
-        let at = |ms| now + Duration::from_millis(ms);
-        assert_eq!(
-            watch.observe(Stage::Deployed, false, true, now),
-            AbilityAction::Tap(Stage::AbilitySent(1))
-        );
-        assert_eq!(
-            watch.observe(Stage::AbilitySent(1), true, true, at(100)),
-            AbilityAction::Watch
-        );
-        assert_eq!(
-            watch.observe(Stage::AbilitySent(1), false, true, at(400)),
-            AbilityAction::Watch
-        );
-        assert_eq!(
-            watch.observe(Stage::AbilitySent(1), false, true, at(800)),
-            AbilityAction::Tap(Stage::AbilitySent(2))
-        );
-        assert_eq!(
-            watch.observe(Stage::AbilitySent(2), false, true, at(1600)),
-            AbilityAction::Tap(Stage::AbilitySent(3))
-        );
-        assert_eq!(
-            watch.observe(Stage::AbilitySent(3), true, true, at(1700)),
-            AbilityAction::Watch
-        );
-        assert_eq!(
-            watch.observe(Stage::AbilitySent(3), true, true, at(1750)),
-            AbilityAction::Watch
-        );
-        assert_eq!(
-            watch.observe(Stage::AbilitySent(3), true, true, at(2000)),
-            AbilityAction::Spent
-        );
-        assert_eq!(
-            AbilityWatch::new().observe(Stage::AbilitySent(3), false, true, at(4000)),
-            AbilityAction::Unverified
-        );
+        let start = watch.since;
+        let mut observe =
+            |ms, colored| watch.observe(colored, true, start + Duration::from_millis(ms));
+        assert_eq!(observe(0, true), Tap);
+        assert_eq!(observe(100, false), Watch);
+        assert_eq!(observe(400, true), Watch);
+        assert_eq!(observe(800, true), Tap);
+        // A long paced interval still allows the second retry to be verified.
+        assert_eq!(observe(5800, true), Watch);
+        assert_eq!(observe(6100, true), Tap);
+        assert_eq!(observe(7100, true), Watch);
+        assert_eq!(observe(9300, true), Unverified);
+        assert_eq!(observe(9500, true), Idle);
+        assert_eq!(observe(9600, false), Idle);
+        assert_eq!(observe(9900, false), Idle);
+        assert_eq!(observe(10000, true), Idle);
+        assert_eq!(observe(10300, true), Tap);
+        assert_eq!(watch.state, AbilityState::Sent(1));
+    }
+
+    #[test]
+    fn each_sustained_recharge_can_trigger_another_use_without_a_battle_cap() {
+        use AbilityAction::*;
+        let mut watch = AbilityWatch::new();
+        let start = watch.since;
+        assert_eq!(watch.observe(true, true, start), Tap);
+        for cycle in 0_u64..4 {
+            let at = |ms: u64| start + Duration::from_millis(cycle * 21300 + ms);
+            assert_eq!(watch.observe(false, true, at(1000)), Watch);
+            assert_eq!(watch.observe(false, true, at(1300)), Idle);
+            assert_eq!(watch.observe(true, false, at(20000)), Idle);
+            assert_eq!(watch.observe(true, false, at(20500)), Idle);
+            assert_eq!(watch.observe(true, true, at(21000)), Idle);
+            assert_eq!(watch.observe(true, true, at(21300)), Tap);
+            assert_eq!(watch.state, AbilityState::Sent(1));
+        }
+    }
+
+    #[test]
+    fn recorded_damage_flash_on_a_spent_hero_does_not_rearm_it() {
+        use AbilityAction::*;
+        let get = |name| frame(name, 1920, 1134, 870);
+        let slot = unit_slots(&get("ability-scout"), Kind::Hero)[0];
+        let ready = get("ability-ready");
+        let grey = get("ability-faded");
+        let flash = get("ability-flash");
+        assert!(slot.hero_colored(&ready) && slot.health(&ready));
+        assert!(slot.health(&flash));
+        assert!(!slot.hero_colored(&flash));
+        assert!(!slot.hero_colored(&grey));
+        let mut watch = AbilityWatch::new();
+        let start = watch.since;
+        let mut observe = |ms, f: &Frame| {
+            watch.observe(
+                slot.hero_colored(f),
+                slot.health_meter(f, true),
+                start + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(observe(0, &ready), Tap);
+        assert_eq!(observe(400, &grey), Watch);
+        assert_eq!(observe(700, &grey), Idle);
+        assert_eq!(observe(1100, &flash), Idle);
+        assert_eq!(observe(1300, &ready), Idle);
+        assert_eq!(observe(1400, &grey), Idle);
+        assert_eq!(observe(4000, &ready), Idle);
+        assert_eq!(observe(4260, &ready), Tap);
+    }
+
+    #[test]
+    fn only_deployed_heroes_can_use_the_short_low_health_meter() {
+        let get = |name| frame(name, 1920, 1134, 870);
+        let slot = unit_slots(&get("ability-scout"), Kind::Hero)[0];
+        let mut view = get("ability-ready");
+        for y in 876..930 {
+            for x in 1140..1255 {
+                let i = (y * view.width + x) * 3;
+                view.bgr[i..i + 3].fill(15);
+            }
+        }
+        assert!(!slot.health_meter(&view, true));
+        for y in 895..902 {
+            for x in 1154..1168 {
+                let i = (y * view.width + x) * 3;
+                view.bgr[i..i + 3].copy_from_slice(&[15, 35, 220]);
+            }
+        }
+        assert!(!slot.health(&view));
+        assert!(slot.health_meter(&view, true));
     }
 
     #[test]
@@ -1063,6 +1220,11 @@ mod tests {
         let heroes = unit_slots(&get("ability-roster"), Kind::Hero);
         assert_eq!(heroes.len(), 4);
         let changing = get("ability-changing");
+        assert!(
+            heroes
+                .iter()
+                .all(|h| h.hero_colored(&changing) != h.faded(&changing))
+        );
         let faded = heroes.iter().filter(|h| h.faded(&changing)).count();
         assert!(faded > 0 && faded < heroes.len());
         let finished = get("ability-finished");
@@ -1139,13 +1301,18 @@ mod tests {
             warden: Slot,
             siege: Slot,
             inputs: Vec<Input>,
+            reject_ability: bool,
         }
         impl HomeIo for Replay {
             fn frame(&mut self) -> Result<Frame> {
                 Ok(self.view.clone())
             }
-            fn tap_ability(&mut self, p: Point) -> Result<()> {
+            fn tap_ability(&mut self, p: Point, ready: &dyn Fn(&Frame) -> bool) -> Result<bool> {
+                assert!(ready(&self.view));
                 assert_eq!(p, self.warden.center);
+                if self.reject_ability {
+                    return Ok(false);
+                }
                 if self.inputs.contains(&Input::Ability) {
                     // Model the game accepting the retry by fading the portrait.
                     let [x, y] = self.warden.center;
@@ -1159,7 +1326,7 @@ mod tests {
                     }
                 }
                 self.inputs.push(Input::Ability);
-                Ok(())
+                Ok(true)
             }
             fn tap(&mut self, p: Point) -> Result<()> {
                 if p == self.siege.center {
@@ -1219,7 +1386,7 @@ mod tests {
             Unit {
                 slot: warden,
                 kind: Kind::Hero,
-                stage: Stage::Deployed,
+                stage: Stage::Deployed(AbilityWatch::new()),
             },
             Unit {
                 slot: siege,
@@ -1233,7 +1400,16 @@ mod tests {
             warden,
             siege,
             inputs: vec![],
+            reject_ability: true,
         };
+        // A canceled paced tap leaves the first attempt available.
+        let before = session.support.units.as_ref().unwrap()[0].stage;
+        assert_eq!(
+            check_ability(&mut io, &mut session, 0, &view)?,
+            AbilityAction::Idle
+        );
+        assert_eq!(session.support.units.as_ref().unwrap()[0].stage, before);
+        io.reject_ability = false;
         assert!(activate_heroes(&mut io, &mut session, &[[0.3, 0.5]], view)?.is_some());
         assert_eq!(
             io.inputs,

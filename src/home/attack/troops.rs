@@ -59,7 +59,20 @@ const PORTRAITS: &[(&str, &[u8])] = portraits!(
     "troops/super_witch",
     "troops/super_wizard",
     "troops/super_yeti",
-    "troops/yeti"
+    "troops/yeti",
+    // Each squad has its own stack. Match the grouped artwork between the
+    // count, level and shortcut overlays, even when one member is also a troop.
+    "squads/wall_breakers",
+    "squads/balloons",
+    "squads/hog_riders",
+    "squads/healers",
+    "squads/dragon_and_rider",
+    "squads/giant_and_wizard",
+    "squads/minions",
+    "squads/golem_and_witch",
+    "squads/miners",
+    "squads/pekka_and_electro_titan",
+    "squads/baby_dragons",
 );
 
 #[derive(Clone, Copy, Debug)]
@@ -466,6 +479,46 @@ mod tests {
     use super::*;
     use crate::ocr::{Backend, OcrEngine};
     use std::path::Path;
+
+    #[test]
+    fn squad_portraits_match_only_their_own_counted_card() {
+        // Composite of the squad sheet and recorded x23 headers. Alternate
+        // selected and resting sizes, with the menu overlays obscured.
+        let frame = super::super::fixture_crop("squads", 240, 910);
+        let expected = [
+            "event_trio",
+            "squads/wall_breakers",
+            "squads/balloons",
+            "squads/hog_riders",
+            "squads/healers",
+            "squads/dragon_and_rider",
+            "squads/giant_and_wizard",
+            "squads/minions",
+            "squads/golem_and_witch",
+            "squads/miners",
+            "squads/pekka_and_electro_titan",
+            "squads/baby_dragons",
+        ];
+        let slots = headers(&frame);
+        assert_eq!(slots.len(), expected.len());
+        let small = crate::imaging::resize_area(&frame, 1280, 720);
+        let scaled = headers(&small);
+        assert_eq!(scaled.len(), slots.len());
+        for (i, name) in expected.into_iter().enumerate() {
+            assert_eq!(selected_border(&frame, &slots[i]), i % 2 == 1, "{name}");
+            assert!(!faded(&frame, &slots[i]), "{name}");
+            let mut matches = PORTRAITS
+                .iter()
+                .filter(|(_, png)| vision::find(&small, png, scaled[i].portrait, 0.84).is_some());
+            let &(identity, png) = matches.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(identity, name, "card {i}");
+            assert!(matches.next().is_none(), "ambiguous match for {name}");
+            assert!(
+                vision::find(&frame, png, slots[i].portrait, 0.84).is_some(),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn selected_and_unselected_gpg_troop_crops_preserve_quantity_and_identity() {

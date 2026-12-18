@@ -36,8 +36,10 @@ pub(crate) trait HomeIo {
         self.tap(point)?;
         Ok(false)
     }
-    fn tap_ability(&mut self, point: [f64; 2]) -> Result<()> {
-        self.tap(point)
+    /// Recheck the battle and card if input pacing requires a new capture.
+    fn tap_ability(&mut self, point: [f64; 2], _ready: &dyn Fn(&Frame) -> bool) -> Result<bool> {
+        self.tap(point)?;
+        Ok(true)
     }
     fn deployment_batch(&self, requested: usize) -> usize {
         requested
