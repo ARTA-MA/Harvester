@@ -1,8 +1,8 @@
 # Harvester 2.0.0
 
-**Windows 11 x64** · [Dashboard guide](docs/ui-2.0.md) · [Full demo (MP4)](docs/media/harvester-2.0.mp4) · [Automatic skip and match (MP4)](docs/media/harvester-2.0-match.mp4)
+**Windows 11 x64** · [Dashboard guide](docs/ui-2.0.md) · [Animated demos](README.md#harvester) · [Dashboard screenshots](README.md#dashboard-guide)
 
-The redesigned dashboard shows why a search paused. **Home** keeps available gold and elixir, active time and confirmed skips together. When a base qualifies, **Match found** marks each minimum it met. Select **View activity** to review the readings or **Resume search** to check the current base again. Both videos show the Windows app reading loot from a simulated game window.
+The redesigned dashboard shows why a search paused. **Home** keeps available gold and elixir, active time and confirmed skips together. When a base qualifies, **Match found** marks each minimum it met. Select **View activity** to review the readings or **Resume search** to check the current base again. Both demos show the Windows app reading loot from a simulated game window.
 
 ## Dashboard changes since 1.9.9
 

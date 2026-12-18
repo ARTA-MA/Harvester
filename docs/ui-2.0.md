@@ -1,10 +1,8 @@
 # Harvester 2.0.0 dashboard guide
 
-[Full demo (MP4)](media/harvester-2.0.mp4) · [Automatic skip and match (MP4)](media/harvester-2.0-match.mp4) · [Install or upgrade](../README.md#install-or-upgrade-to-200)
+[Dashboard screenshots](../README.md#dashboard-guide) · [Install or upgrade](../README.md#install-or-upgrade-to-200)
 
-The full demo follows a search from setting the minimums to stopping the session. The short clip shows why Harvester skips a base with over a million elixir. With **Both resources** selected, it also needs 1,250,000 gold.
-
-In both videos and the screenshots, the Windows app reads sample loot panels from a simulated game window named **Recorded sample**. **Auto Attack** and **Auto Wall Upgrades** stay off.
+The [README demos](../README.md#harvester) and screenshots use a simulated game window named **Recorded sample**. **Auto Attack** and **Auto Wall Upgrades** stay off.
 
 ## Choose the game window
 
