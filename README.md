@@ -4,13 +4,13 @@ Find a **Clash of Clans** base with enough gold and elixir. Harvester checks eac
 
 ## One skip, then a match · 11 seconds
 
-![Harvester skips a base with 987,911 gold and pauses when the next base meets both targets.](https://github.com/ARTA-MA/Harvester/releases/download/v2.0.0/harvester-2.0-match-50fps.gif)
+![Harvester skips a base with 987,911 gold and pauses when the next base meets both targets.](https://raw.githubusercontent.com/ARTA-MA/Harvester/main/docs/media/harvester-2.0-match-50fps.gif)
 
 The first base has enough elixir but falls short of **1,250,000 gold**. With **Both resources** selected, Harvester skips it and pauses on the next base.
 
 ## Set your targets and start searching · 33 seconds
 
-![Use the slider for elixir, type an exact gold target, select Both resources and start a search.](https://github.com/ARTA-MA/Harvester/releases/download/v2.0.0/harvester-2.0-50fps.gif)
+![Use the slider for elixir, type an exact gold target, select Both resources and start a search.](https://raw.githubusercontent.com/ARTA-MA/Harvester/main/docs/media/harvester-2.0-50fps.gif)
 
 Both demos and the [dashboard screenshots](#dashboard-guide) use a simulated game window.
 
