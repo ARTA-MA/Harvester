@@ -63,6 +63,7 @@ function New-ReleaseFiles([string]$Destination, [string]$archive, [string]$check
         'README.md', 'CHANGELOG.md', 'LICENSE', 'docs/ui-2.0.md',
         'media/dashboard.png', 'media/statistics.png', 'media/scouting-session.png',
         'docs/images/ui-2.0/settings.png', 'docs/images/ui-2.0/editor.png', 'docs/images/ui-2.0/activity.png',
+        'docs/media/harvester-2.0-match.gif', 'docs/media/harvester-2.0.gif',
         'docs/media/harvester-2.0.jpg', 'docs/media/harvester-2.0.mp4', 'docs/media/harvester-2.0-match.mp4'
     )) {
         Copy-Payload (Join-Path $root $name) $name

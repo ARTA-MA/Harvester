@@ -1,25 +1,46 @@
 # Harvester
 
-Harvester searches for opponents in Clash of Clans Home Village on Google Play Games for PC. Set your gold and elixir minimums and choose whether you need one or both. Harvester reads the available loot, skips bases that fall short and pauses on a match. Auto Attack and Auto Wall Upgrades are optional.
+Harvester searches for **Clash of Clans** opponents in Home Village on Google Play Games for PC. Set your gold and elixir targets, and Harvester skips bases until it finds a match.
 
-**Windows 11 x64 · Version 2.0.0** · [Downloads](https://github.com/ARTA-MA/Harvester/releases) · [Install or upgrade](#install-or-upgrade-to-200) · [Release notes](CHANGELOG.md#harvester-200) · [Known issues](#known-issues-under-live-verification)
+## See a search in 11 seconds
 
-## The 2.0.0 dashboard
+This search requires **1,250,000 gold** and **1,000,000 elixir** on the same base. Watch the gold count on the first one.
 
-**Home** puts the current loot, elapsed time and skip count together. When a base qualifies, a check mark appears beside each resource that met its minimum. Select **View activity** to see the readings that led to the match.
+![Harvester skips the first base, then pauses on Match found with green checks beside gold and elixir.](docs/media/harvester-2.0-match.gif)
 
-[![Watch the simulated search in Harvester 2.0. Home shows a paused match with both gold and elixir checked after one skip.](docs/media/harvester-2.0.jpg)](docs/media/harvester-2.0.mp4)
+| Base | Gold available | Elixir available | Result |
+| --- | ---: | ---: | --- |
+| First | 987,911 | 1,034,500 | Skipped. Gold fell short. |
+| Second | 2,530,513 | 1,537,584 | Paused. Both targets met. |
 
-[Full demo (MP4)](docs/media/harvester-2.0.mp4) · [Short clip · Automatic skip and match (MP4)](docs/media/harvester-2.0-match.mp4) · [Dashboard guide with screenshots](docs/ui-2.0.md)
+With **Either resource** selected, the first base would have qualified on elixir alone.
 
-The demo uses a simulated game window. With **Both resources** selected, the first base clears 1,000,000 elixir but falls short of 1,250,000 gold. Harvester skips it and pauses on the next base, which meets both targets. Scouting adds to **Active runtime** and leaves collected loot and **Total attacks** unchanged.
+## Follow the full search in 33 seconds
 
-## Install or upgrade to 2.0.0
+Drag the elixir slider, type an exact gold amount, then choose **Both resources** and **Start search**.
+
+![Full walkthrough showing how to set loot targets, start a search, review a match and stop with the last readings visible.](docs/media/harvester-2.0.gif)
+
+When **Match found** appears, choose **View activity** to review the readings, **Resume search** to check the current base again, or **Stop** to change your targets.
+
+Both demos use a simulated game window. **Auto Attack** and **Auto Wall Upgrades** are optional and stay off throughout.
+
+[Step-by-step guide with screenshots](docs/ui-2.0.md) · [Short MP4](docs/media/harvester-2.0-match.mp4) · [Full MP4](docs/media/harvester-2.0.mp4)
+
+## Download Harvester 2.0.0
+
+**Windows 11 x64** · Requires Google Play Games for PC and the Microsoft Visual C++ x64 runtime.
 
 > [!WARNING]
 > Automated game input may affect your account under the game’s terms of service.
 
-Save `Harvester-2.0.0-windows-x64.zip` and its checksum file, `Harvester-2.0.0-windows-x64.zip.sha256`, in the same folder. Run this check in PowerShell from that folder and continue only if it returns `True`.
+**[Download the Windows app (.zip)](https://github.com/ARTA-MA/Harvester/releases/download/v2.0.0/Harvester-2.0.0-windows-x64.zip)** · [Download SHA-256 checksum](https://github.com/ARTA-MA/Harvester/releases/download/v2.0.0/Harvester-2.0.0-windows-x64.zip.sha256)
+
+[All releases](https://github.com/ARTA-MA/Harvester/releases) · [What changed in 2.0.0](CHANGELOG.md#harvester-200) · [Known issues](#known-issues-under-live-verification)
+
+## Install or upgrade to 2.0.0
+
+Save both files in the same folder. Open PowerShell in that folder and run the check below. Continue only if it returns `True`.
 
 ```powershell
 $zip = 'Harvester-2.0.0-windows-x64.zip'
@@ -35,14 +56,15 @@ Close Harvester and extract the entire ZIP into a new writable folder. Keep `Har
 
 ## Get started
 
-1. Open **Harvester.exe** in the extracted folder.
-2. Open Clash of Clans in Google Play Games. Harvester opens **Settings** on first launch. Select **Choose window** and pick the running game. The list refreshes each time you open it.
-3. Choosing the window opens **Home**. The search finds the visible Next button automatically.
-4. On **Home**, choose your minimum gold and elixir. Both sliders run from **0 to 2,000,000** in steps of 10,000. Click a displayed value to type an exact amount, including a higher one. **Either resource** pauses if at least one threshold is met. **Both resources** requires both.
-5. For loot-only search, open an opponent’s base and click **Start search**. For **Auto Attack** or **Auto Wall Upgrades**, enable the feature on Home to reveal its settings. Return to Home Village and click **Start session**. A walls-only session can start as soon as you choose the game window.
-6. **Pause search** keeps the session open. Use **Resume search** to continue or **Stop** to change your minimums. After you stop, Home keeps the last readings visible and offers **Start again**. With the dashboard focused, F6 pauses or resumes a session and F7 stops it.
+1. **Connect the game.** Open Clash of Clans in Google Play Games for PC, then run `Harvester.exe`. In **Settings**, select **Choose window** and pick the game. Open the list again to refresh it.
+2. **Set your targets.** On **Home**, drag each slider in steps of 10,000 or click the amount to type an exact value. The sliders go up to 2,000,000. You can type a higher number.
+3. **Choose a match rule.** Select **Either resource** if gold or elixir alone is enough. Select **Both resources** if you need both minimums met.
+4. **Start a search.** For your first search, leave both automation switches off. Open an opponent’s base and select **Start search**. Harvester finds the **Next** button automatically.
+5. **Control the session.** Use **Pause search** to take a break or **Stop** to edit your targets. With Harvester focused, **F6** pauses or resumes and **F7** stops. **Start again** resets the timer and skip count.
 
-The release starts with visible mode enabled, two 2,000,000 thresholds and a 200-skip budget.
+A fresh install starts in **Visible** mode with 2,000,000 gold, 2,000,000 elixir and a limit of 200 skips. Lower the targets to follow the walkthrough above.
+
+**Optional automation.** Enable **Auto Attack** or **Auto Wall Upgrades** on Home to reveal its settings. Return to Home Village and select **Start session**. For wall upgrades alone, you can start as soon as you choose the game window.
 
 ## Dashboard and search behavior
 
