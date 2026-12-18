@@ -19,7 +19,7 @@ The redesigned dashboard shows why a search paused. **Home** keeps available gol
 
 ## Upgrading from 1.9.9
 
-Close Harvester, extract the full ZIP into a new writable folder and copy `config.json`, `statistics.json` and `replays` to keep your settings, totals and clips. If you use a custom config path, keep using it. See the [installation and checksum instructions](README.md#install-or-upgrade-to-200) and [known issues under live verification](README.md#known-issues-under-live-verification).
+Close Harvester, extract the full ZIP into a new writable folder and copy `config.json`, `statistics.json` and `replays` to keep your settings, totals and clips. If you use a custom config path, keep using it. See the [installation and checksum instructions](README.md#install-or-upgrade-to-200) and [known issues under live verification](docs/reference.md#known-issues-under-live-verification).
 
 # Harvester 1.9.9
 
@@ -95,7 +95,7 @@ Both Windows archives have 155 entries and record 144 source inputs. Of those in
 - The extracted 1.9.9 executable passed three CPU self-tests. CPU, DirectML and Automatic each read all 48 expected values across 24 labeled images. The package verification report for this ZIP also passed its dashboard, platform and command-line checks.
 - Rust formatting and Clippy passed. The test run with available developer fixtures reported **125 passed and 0 failed**. Two interactive tests were ignored by default. Two tests for a settled pan and a short name in a restored window were excluded because the before and after images were unavailable. Some cases depend on private screenshots.
 
-**Live verification remains open** for [Next staying on the same opponent (#1)](https://github.com/ARTA-MA/Harvester/issues/1) and [a wall round stopping while another wall is affordable (#2)](https://github.com/ARTA-MA/Harvester/issues/2). See [what to capture](https://github.com/ARTA-MA/Harvester/blob/v1.9.9/README.md#known-issues-under-live-verification) if either occurs.
+**Live verification remains open** for [Next staying on the same opponent (#1)](https://github.com/ARTA-MA/Harvester/issues/1) and [a wall round stopping while another wall is affordable (#2)](https://github.com/ARTA-MA/Harvester/issues/2). See [what to capture](https://github.com/ARTA-MA/Harvester/blob/v1.9.9/docs/reference.md#known-issues-under-live-verification) if either occurs.
 
 # Harvester 1.9.5
 

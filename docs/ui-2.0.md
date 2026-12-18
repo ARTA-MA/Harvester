@@ -57,7 +57,7 @@ After you select a window, **Settings** groups the controls into **Game and capt
 | Control | When to use it |
 | --- | --- |
 | **OCR backend** and **Test OCR** | Choose Automatic, CPU or DirectML GPU. Test OCR checks three bundled samples with that backend. |
-| **Instant Replay** | Keep the last 30 seconds available for gameplay errors. Once the folder exists, select **Activity → Open replays folder**. See [replay setup](../README.md#gameplay-error-replays). |
+| **Instant Replay** | Keep the last 30 seconds available for gameplay errors. Once the folder exists, select **Activity → Open replays folder**. See [replay setup](reference.md#gameplay-error-replays). |
 | **Maximum skips** | Limit the number of bases Harvester can skip before pausing. The default is 200. |
 | **Read stability timeout** | Set how long Harvester waits for three matching loot readings before retrying. The default is 2 seconds. |
 | **Loot detection timeout** | Set the overall time available to find and read the loot panel and confirm Next. The default is 20 seconds. |
