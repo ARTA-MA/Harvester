@@ -10,7 +10,7 @@ Released December 22, 2026 for Windows 11 x64. [Download the ZIP](https://github
 
 - **Local preferences.** Git ignores `Harvester.motion.txt` in the checkout root. The packager leaves personal motion preferences out of the ZIP.
 - **Assets and packaging.** Removed the unused Outfit SemiBold and Russo One Regular fonts, their two license files and the retired JPEG demo poster. The package keeps the Inter license for all four embedded weights.
-- **Documentation.** The README now includes two animated demos and a six-screenshot dashboard guide. The [reference](docs/reference.md) covers setup, automation, verification and packaging.
+- **Documentation.** The [search preview](README.md#harvester), [full walkthrough](docs/ui-2.0.md#follow-the-search-in-the-demo) and [six dashboard screenshots](README.md#dashboard-guide) show how to find a match. The [reference](docs/reference.md) covers setup, automation, verification and packaging.
 - **Source cleanup.** Normalized line endings in `build-inputs.ps1`, `package-release.ps1`, `verify-gui.ps1`, `verify-package.ps1`, `src/home/attack/camera.rs` and the Windows resource and manifest files.
 - **Tests.** Added checks that only `system` reads the Windows animation preference and that a Windows settings change leaves the default editor transition in progress.
 
@@ -18,7 +18,7 @@ Released December 22, 2026 for Windows 11 x64. [Download the ZIP](https://github
 
 # Harvester 2.0.0
 
-**Windows 11 x64** · [Dashboard guide](docs/ui-2.0.md) · [Animated demos](README.md#harvester) · [Dashboard screenshots](README.md#dashboard-guide)
+**Windows 11 x64** · [Search preview](README.md#harvester) · [Full walkthrough](docs/ui-2.0.md#follow-the-search-in-the-demo) · [Dashboard screenshots](README.md#dashboard-guide)
 
 The redesigned dashboard shows why a search paused. **Home** keeps available gold and elixir, active time and confirmed skips together. When a base qualifies, **Match found** marks each minimum it met. Select **View activity** to review the readings or **Resume search** to check the current base again. Both demos show the Windows app reading loot from a simulated game window.
 

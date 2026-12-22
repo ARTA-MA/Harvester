@@ -2,7 +2,7 @@
 
 [Dashboard screenshots](../README.md#dashboard-guide) · [Install or upgrade](../README.md#install-or-upgrade-to-201)
 
-The [README demos](../README.md#harvester) and screenshots use a simulated game window named **Recorded sample**. **Auto Attack** and **Auto Wall Upgrades** stay off.
+The walkthrough and screenshots use a simulated game window named **Recorded sample**. **Auto Attack** and **Auto Wall Upgrades** stay off.
 
 ## Choose the game window
 
@@ -16,6 +16,8 @@ The [README demos](../README.md#harvester) and screenshots use a simulated game 
 </p>
 
 ## Follow the search in the demo
+
+![A user adjusts the elixir slider, enters a gold minimum and selects Both resources. Harvester skips one base and pauses on a match.](https://raw.githubusercontent.com/ARTA-MA/Harvester/main/docs/media/harvester-2.0-50fps.gif)
 
 The demo starts at 1,000,000 gold and 800,000 elixir. A fresh Windows package starts at 2,000,000 for each.
 
