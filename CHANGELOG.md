@@ -1,11 +1,17 @@
-# Unreleased
+# Harvester 2.0.1
 
-## December 22, 2026
+Released December 22, 2026 for Windows 11 x64. [Download the ZIP](https://github.com/ARTA-MA/Harvester/releases/download/v2.0.1/Harvester-2.0.1-windows-x64.zip) · [Verify the download](docs/reference.md#verify-the-download) · [Compare the source](https://github.com/ARTA-MA/Harvester/compare/v2.0.0...v2.0.1)
 
-- **Dashboard motion.** Harvester now uses its own animation timings by default, even if Windows disables animations during a session. Use [motion settings](docs/reference.md#dashboard-motion) to choose `reduced` or follow Windows with `system`. The published 2.0.0 ZIP still defaults to `system` and accepts `full`.
+**Dashboard animations stay on by default.** Tab changes, button feedback, the amount editor, session controls and match checks keep their usual timing even when Windows animations are off. Harvester leaves your Windows settings unchanged. The dashboard header now shows **v2.0.1**. The command line and Windows file properties report the same version.
+
+**Upgrading from 2.0.0?** Close Harvester, extract the full ZIP into a new writable folder and copy `config.json`, `statistics.json` and `replays` from your previous installation. Run `Harvester.exe` from the new folder. For full motion, leave out `Harvester.motion.txt`. To follow Windows as in 2.0.0, save `system` in that file beside the executable. Use `reduced` for immediate transitions. [See all motion settings](docs/reference.md#dashboard-motion).
+
+## Other changes in 2.0.1
+
 - **Local preferences.** Git ignores `Harvester.motion.txt` in the checkout root. The packager leaves personal motion preferences out of the ZIP.
-- **Assets and packaging.** Removed the unused Outfit SemiBold and Russo One Regular fonts, their two license files and the retired JPEG demo poster. The package keeps the Inter license for all four embedded weights. Both README demos and all six dashboard screenshots remain available.
-- **Source cleanup.** Normalized line endings in `build-inputs.ps1`, `package-release.ps1`, `verify-gui.ps1`, `verify-package.ps1` and `src/home/attack/camera.rs`. Git checks out PowerShell scripts with CRLF and Rust files with LF.
+- **Assets and packaging.** Removed the unused Outfit SemiBold and Russo One Regular fonts, their two license files and the retired JPEG demo poster. The package keeps the Inter license for all four embedded weights.
+- **Documentation.** The README now includes two animated demos and a six-screenshot dashboard guide. The [reference](docs/reference.md) covers setup, automation, verification and packaging.
+- **Source cleanup.** Normalized line endings in `build-inputs.ps1`, `package-release.ps1`, `verify-gui.ps1`, `verify-package.ps1`, `src/home/attack/camera.rs` and the Windows resource and manifest files.
 - **Tests.** Added checks that only `system` reads the Windows animation preference and that a Windows settings change leaves the default editor transition in progress.
 
 **Verification.** The Windows release build, formatting and Clippy passed. All 45 dashboard tests passed, and the packaged dashboard passed interaction checks with no preference file and with each of the three modes. The full Rust run had 163 passes, 11 failures due to missing private images and two ignored tests. The packaged CPU self-test read all three samples correctly. The [private screenshot regression](docs/reference.md#build-test-and-package) could not finish without the complete set of 24 captures.
@@ -31,7 +37,7 @@ The redesigned dashboard shows why a search paused. **Home** keeps available gol
 
 ## Upgrading from 1.9.9
 
-Close Harvester, extract the full ZIP into a new writable folder and copy `config.json`, `statistics.json` and `replays` to keep your settings, totals and clips. If you use a custom config path, keep using it. See the [installation and checksum instructions](README.md#install-or-upgrade-to-200) and [known issues under live verification](docs/reference.md#known-issues-under-live-verification).
+Close Harvester, extract the full ZIP into a new writable folder and copy `config.json`, `statistics.json` and `replays` to keep your settings, totals and clips. If you use a custom config path, keep using it. See the [installation and checksum instructions](README.md#install-or-upgrade-to-201) and [known issues under live verification](docs/reference.md#known-issues-under-live-verification).
 
 # Harvester 1.9.9
 

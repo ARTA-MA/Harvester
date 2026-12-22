@@ -1,6 +1,6 @@
-# Harvester 2.0.0 dashboard guide
+# Harvester 2.0.1 dashboard guide
 
-[Dashboard screenshots](../README.md#dashboard-guide) · [Install or upgrade](../README.md#install-or-upgrade-to-200)
+[Dashboard screenshots](../README.md#dashboard-guide) · [Install or upgrade](../README.md#install-or-upgrade-to-201)
 
 The [README demos](../README.md#harvester) and screenshots use a simulated game window named **Recorded sample**. **Auto Attack** and **Auto Wall Upgrades** stay off.
 
@@ -81,8 +81,8 @@ With the dashboard focused, **F6** pauses or resumes a session and **F7** stops 
 - On a slider, **Left** and **Right** adjust one step. **Home** and **End** jump to the endpoints. **Enter** opens the editor. While typing, **Enter** saves a valid amount and **Escape** cancels.
 - In Activity, **Up** and **Down** move through events. **Home** shows the newest event and **End** the oldest.
 
-With full motion, the amount editor opens beside its field, the start button changes into session controls and the match checks appear in sequence. Builds from `main` keep these transitions on even when Windows animations are off.
+In 2.0.1, the amount editor opens beside its field, the start button changes into session controls and the match checks appear in sequence. These transitions stay on by default even when Windows animations are off.
 
-The 2.0.0 download follows Windows by default. To keep animations on in that version, save `full` in `Harvester.motion.txt` beside `Harvester.exe` and restart. You can also [choose reduced motion or follow Windows](reference.md#dashboard-motion) for this installation.
+To [reduce motion or follow Windows](reference.md#dashboard-motion), save `reduced` or `system` in `Harvester.motion.txt` beside `Harvester.exe` and restart. Remove the file to restore full motion.
 
-[Back to the README](../README.md) · [Release notes](../CHANGELOG.md#harvester-200)
+[Back to the README](../README.md) · [Release notes](../CHANGELOG.md#harvester-201)

@@ -1,6 +1,6 @@
 # Harvester reference
 
-[Back to the README](../README.md) · [Dashboard guide](ui-2.0.md) · [Release notes](../CHANGELOG.md#harvester-200)
+[Back to the README](../README.md) · [Dashboard guide](ui-2.0.md) · [Release notes](../CHANGELOG.md#harvester-201)
 
 - [Verify the download](#verify-the-download)
 - [Search controls and automation](#dashboard-and-search-behavior)
@@ -14,10 +14,10 @@
 
 ## Verify the download
 
-Download the ZIP and its checksum from the [release page](https://github.com/ARTA-MA/Harvester/releases/tag/v2.0.0). Save both files in the same folder. Open PowerShell in that folder and run the check below. Continue only if it returns `True`.
+Download the ZIP and its checksum from the [2.0.1 release page](https://github.com/ARTA-MA/Harvester/releases/tag/v2.0.1). Save both files in the same folder. Open PowerShell in that folder and run the check below. Continue only if it returns `True`.
 
 ```powershell
-$zip = 'Harvester-2.0.0-windows-x64.zip'
+$zip = 'Harvester-2.0.1-windows-x64.zip'
 $expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Split(' ')[0]
 (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -eq $expected
 ```
@@ -70,7 +70,7 @@ Uncovered foreground targets can receive simultaneous Windows touch contacts. Ha
 
 ## Dashboard motion
 
-Builds from `main` use full motion by default. Turning off Windows animations leaves the dashboard fade, tab changes, hover and press feedback, amount editor, session controls and match checks at their usual speed. Harvester leaves your Windows settings unchanged.
+Harvester 2.0.1 uses full motion by default. Turning off Windows animations leaves the dashboard fade, tab changes, hover and press feedback, amount editor, session controls and match checks at their usual speed. Harvester leaves your Windows settings unchanged.
 
 To choose a mode for one installation, save a plain text file named `Harvester.motion.txt` beside `Harvester.exe`. Enter one word and restart Harvester.
 
@@ -80,7 +80,7 @@ To choose a mode for one installation, save a plain text file named `Harvester.m
 | `reduced` | Show changes immediately. Focus rings, button presses and match checks remain visible. |
 | `system` | Follow **Windows Settings → Accessibility → Visual effects → Animation effects**, including changes while Harvester runs. |
 
-Remove the file and restart to restore the default. A missing, unreadable, empty or unrecognized setting selects `full` in current source builds. The [2.0.0 download](https://github.com/ARTA-MA/Harvester/releases/tag/v2.0.0) defaults to `system`, so use `full` there to keep animations on.
+Remove the file and restart to restore the default. A missing, unreadable, empty or unrecognized setting selects `full` in 2.0.1. To keep the behavior of 2.0.0 after upgrading, choose `system`.
 
 ## Gameplay error replays
 
@@ -110,7 +110,7 @@ A skip requires a cloud transition or three agreeing readings from a different v
 
 ## Known issues under live verification
 
-| Report | What to capture if it happens in 2.0.0 |
+| Report | What to capture if it happens in 2.0.1 |
 | --- | --- |
 | [Wall upgrades end with affordable walls remaining (#2)](https://github.com/ARTA-MA/Harvester/issues/2) | One successful upgrade with a free builder, the next wall price, both balances and the final Activity entry. |
 | [Next stays on the same opponent (#1)](https://github.com/ARTA-MA/Harvester/issues/1) | The first successful skip, the next opponent, window focus and the Activity entry after the retry. Include the moment the game gains focus. |
@@ -154,7 +154,7 @@ The default Cargo build writes `target/release/harvester.exe`. For a standalone 
 ```powershell
 .\scripts\verify-core.ps1 -Gpu
 .\scripts\package-release.ps1
-.\scripts\verify-package.ps1 -Package .\dist\Harvester-2.0.0-windows-x64.zip -Gpu
+.\scripts\verify-package.ps1 -Package .\dist\Harvester-2.0.1-windows-x64.zip -Gpu
 ```
 
 Omit `-Gpu` on a CPU-only machine. Pass the core run's `result.json` to the packager via `-CoreReport` to bind the package to that tested executable and source. The packager writes an extracted folder, deterministic ZIP and SHA-256 sidecar under `dist`. Verification checks the extracted files, embedded fonts, command-line entry points and dashboard. It compares the packaged OCR readings directly with the reference labels and records GPU provider events when requested. Machine-local evidence goes in the ignored `verification` directory.

@@ -12,11 +12,11 @@ The first base has enough elixir but falls short of **1,250,000 gold**. With **B
 
 ![Use the slider for elixir, type an exact gold target, select Both resources and start a search.](https://raw.githubusercontent.com/ARTA-MA/Harvester/main/docs/media/harvester-2.0-50fps.gif)
 
-Both demos and the [dashboard screenshots](#dashboard-guide) use a simulated game window.
+Both demos and the [dashboard screenshots](#dashboard-guide) show 2.0.0 with a simulated game window. The new download shows **v2.0.1** in the title bar.
 
-## Install or upgrade to 2.0.0
+## Install or upgrade to 2.0.1
 
-**[Download for Windows 11 x64](https://github.com/ARTA-MA/Harvester/releases/download/v2.0.0/Harvester-2.0.0-windows-x64.zip)** · [SHA-256 checksum](https://github.com/ARTA-MA/Harvester/releases/download/v2.0.0/Harvester-2.0.0-windows-x64.zip.sha256) · [Release notes](CHANGELOG.md#harvester-200)
+**[Download Harvester 2.0.1 for Windows 11 x64](https://github.com/ARTA-MA/Harvester/releases/download/v2.0.1/Harvester-2.0.1-windows-x64.zip)** · [SHA-256 checksum](https://github.com/ARTA-MA/Harvester/releases/download/v2.0.1/Harvester-2.0.1-windows-x64.zip.sha256) · [Release notes](CHANGELOG.md#harvester-201)
 
 Requires Google Play Games for PC and the Microsoft Visual C++ x64 runtime.
 
@@ -27,7 +27,7 @@ Requires Google Play Games for PC and the Microsoft Visual C++ x64 runtime.
 
 **Upgrading?** Close Harvester first. Copy `config.json`, `statistics.json` and `replays` from your previous installation to keep your settings, totals and clips.
 
-**Keep animations on.** Builds from `main` use full dashboard motion by default. For the 2.0.0 download, save `full` in `Harvester.motion.txt` beside `Harvester.exe` and restart. See [motion settings](docs/reference.md#dashboard-motion) for reduced motion and Windows preferences.
+**New in 2.0.1.** Dashboard animations stay on at their usual speed even when Windows animations are off. You can [reduce motion or follow Windows](docs/reference.md#dashboard-motion) for this installation.
 
 ## Dashboard guide
 
