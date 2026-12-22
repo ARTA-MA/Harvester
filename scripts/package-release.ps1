@@ -63,8 +63,7 @@ function New-ReleaseFiles([string]$Destination, [string]$archive, [string]$check
         'README.md', 'CHANGELOG.md', 'LICENSE', 'docs/ui-2.0.md',
         'media/dashboard.png', 'media/statistics.png', 'media/scouting-session.png',
         'docs/images/ui-2.0/settings.png', 'docs/images/ui-2.0/editor.png', 'docs/images/ui-2.0/activity.png',
-        'docs/reference.md',
-        'docs/media/harvester-2.0.jpg'
+        'docs/reference.md'
     )) {
         Copy-Payload (Join-Path $root $name) $name
     }
@@ -74,7 +73,7 @@ function New-ReleaseFiles([string]$Destination, [string]$archive, [string]$check
     foreach ($name in @('onnxruntime.dll','onnxruntime_providers_shared.dll','LICENSE','ThirdPartyNotices.txt')) {
         Copy-Payload (Join-Path $root "assets/runtime/$name") "assets/runtime/$name"
     }
-    foreach ($notice in @('paddleocr/LICENSE','opencv/LICENSE','fonts/outfit/OFL.txt','fonts/russoone/OFL.txt','fonts/inter/OFL.txt','phosphor/LICENSE.txt')) {
+    foreach ($notice in @('paddleocr/LICENSE','opencv/LICENSE','fonts/inter/OFL.txt','phosphor/LICENSE.txt')) {
         Copy-Payload (Join-Path $root "notices/$notice") "notices/$notice"
     }
     $dependencies = @()
