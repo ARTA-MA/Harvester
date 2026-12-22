@@ -4,31 +4,30 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
 
-fn motion_override(text: &str) -> Option<bool> {
-    let setting = text.trim_start_matches('\u{feff}').trim();
-    if setting.eq_ignore_ascii_case("full") {
-        Some(false)
-    } else if setting.eq_ignore_ascii_case("reduced") {
-        Some(true)
-    } else {
-        None
-    }
+fn prefer_reduced_motion(text: Option<&str>, windows_reduced: impl FnOnce() -> bool) -> bool {
+    let setting = text
+        .unwrap_or_default()
+        .trim_start_matches('\u{feff}')
+        .trim();
+    // Full motion is the default. Only an explicit "system" opts into Windows changes.
+    setting.eq_ignore_ascii_case("reduced")
+        || (setting.eq_ignore_ascii_case("system") && windows_reduced())
 }
 
 fn reduced_motion() -> bool {
-    // Portable, installation-specific preference. Never change the Windows setting.
-    if let Ok(exe) = std::env::current_exe()
-        && let Ok(text) = std::fs::read_to_string(exe.with_file_name("Harvester.motion.txt"))
-        && let Some(reduced) = motion_override(&text)
-    {
-        return reduced;
-    }
+    let setting = std::env::current_exe()
+        .and_then(|exe| std::fs::read_to_string(exe.with_file_name("Harvester.motion.txt")))
+        .ok();
+    prefer_reduced_motion(setting.as_deref(), windows_reduced_motion)
+}
+
+fn windows_reduced_motion() -> bool {
     let mut enabled = 1_i32;
     // Windows Settings > Accessibility > Visual effects > Animation effects.
-    unsafe {
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0);
-    }
-    enabled == 0
+    let success = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
+    };
+    success != 0 && enabled == 0
 }
 
 #[derive(Clone, Copy)]
@@ -449,12 +448,27 @@ mod tests {
     }
 
     #[test]
-    fn local_motion_opt_in_is_explicit_and_falls_back_to_windows() {
-        assert_eq!(motion_override("\u{feff}FULL\r\n"), Some(false));
-        assert_eq!(motion_override(" reduced "), Some(true));
-        for system in ["", "system", "fuller", "unknown"] {
-            assert_eq!(motion_override(system), None);
+    fn only_system_motion_consults_windows() {
+        let unexpected = || panic!("Windows should only be queried in system mode");
+        for setting in [None, Some(""), Some("unknown"), Some("\u{feff}FULL\r\n")] {
+            assert!(!prefer_reduced_motion(setting, unexpected));
         }
+        assert!(prefer_reduced_motion(Some(" reduced "), unexpected));
+        assert!(prefer_reduced_motion(Some("\u{feff}System\r\n"), || true));
+        assert!(!prefer_reduced_motion(Some("system"), || false));
+    }
+
+    #[test]
+    fn disabling_windows_animations_does_not_interrupt_default_motion() {
+        let mut motion = Motion::new(Tab::Home);
+        motion.set_reduced_motion(prefer_reduced_motion(None, || false));
+        let start = Instant::now();
+        motion.set_editor_at(true, start);
+        motion.set_reduced_motion(prefer_reduced_motion(None, || true));
+        let halfway = start + Duration::from_millis(105);
+        assert_eq!(motion.editor(halfway), 0.5);
+        assert!(motion.running(halfway));
+        assert!(!motion.running(start + Duration::from_millis(180)));
     }
 
     #[test]

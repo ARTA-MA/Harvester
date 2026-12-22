@@ -2,6 +2,7 @@
 /dist/
 /verification/
 /config.json
+/Harvester.motion.txt
 /statistics.json
 /replays/
 /statistics.lock
