@@ -1,3 +1,15 @@
+# Unreleased
+
+## December 22, 2026
+
+- **Dashboard motion.** Harvester now uses its own animation timings by default, even if Windows disables animations during a session. Use [motion settings](docs/reference.md#dashboard-motion) to choose `reduced` or follow Windows with `system`. The published 2.0.0 ZIP still defaults to `system` and accepts `full`.
+- **Local preferences.** Git ignores `Harvester.motion.txt` in the checkout root. The packager leaves personal motion preferences out of the ZIP.
+- **Assets and packaging.** Removed the unused Outfit SemiBold and Russo One Regular fonts, their two license files and the retired JPEG demo poster. The package keeps the Inter license for all four embedded weights. Both README demos and all six dashboard screenshots remain available.
+- **Source cleanup.** Normalized line endings in `build-inputs.ps1`, `package-release.ps1`, `verify-gui.ps1`, `verify-package.ps1` and `src/home/attack/camera.rs`. Git checks out PowerShell scripts with CRLF and Rust files with LF.
+- **Tests.** Added checks that only `system` reads the Windows animation preference and that a Windows settings change leaves the default editor transition in progress.
+
+**Verification.** The Windows release build, formatting and Clippy passed. All 45 dashboard tests passed, and the packaged dashboard passed interaction checks with no preference file and with each of the three modes. The full Rust run had 163 passes, 11 failures due to missing private images and two ignored tests. The packaged CPU self-test read all three samples correctly. The [private screenshot regression](docs/reference.md#build-test-and-package) could not finish without the complete set of 24 captures.
+
 # Harvester 2.0.0
 
 **Windows 11 x64** · [Dashboard guide](docs/ui-2.0.md) · [Animated demos](README.md#harvester) · [Dashboard screenshots](README.md#dashboard-guide)

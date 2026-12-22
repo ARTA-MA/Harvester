@@ -81,6 +81,8 @@ With the dashboard focused, **F6** pauses or resumes a session and **F7** stops 
 - On a slider, **Left** and **Right** adjust one step. **Home** and **End** jump to the endpoints. **Enter** opens the editor. While typing, **Enter** saves a valid amount and **Escape** cancels.
 - In Activity, **Up** and **Down** move through events. **Home** shows the newest event and **End** the oldest.
 
-With animation enabled, the amount editor opens beside its field, the start button changes into session controls and the match checks appear in sequence. Harvester follows **Windows Settings → Accessibility → Visual effects → Animation effects**. For this installation only, save `Harvester.motion.txt` beside `Harvester.exe` with the single word `reduced` or `full` and restart. Reduced motion keeps focus rings, pressed states and match checks visible. Remove the file and restart to follow Windows again.
+With full motion, the amount editor opens beside its field, the start button changes into session controls and the match checks appear in sequence. Builds from `main` keep these transitions on even when Windows animations are off.
+
+The 2.0.0 download follows Windows by default. To keep animations on in that version, save `full` in `Harvester.motion.txt` beside `Harvester.exe` and restart. You can also [choose reduced motion or follow Windows](reference.md#dashboard-motion) for this installation.
 
 [Back to the README](../README.md) · [Release notes](../CHANGELOG.md#harvester-200)

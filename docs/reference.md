@@ -4,6 +4,7 @@
 
 - [Verify the download](#verify-the-download)
 - [Search controls and automation](#dashboard-and-search-behavior)
+- [Dashboard motion](#dashboard-motion)
 - [Error replays](#gameplay-error-replays) and [lifetime statistics](#lifetime-statistics)
 - [Scouting and window behavior](#scouting-and-window-behavior)
 - [Known issues](#known-issues-under-live-verification)
@@ -42,8 +43,6 @@ A fresh install starts in **Visible** mode with 2,000,000 gold, 2,000,000 elixir
 
 Ctrl+1 through Ctrl+4 select the tabs. Tab and Shift+Tab move keyboard focus. On a focused threshold bar, Left and Right adjust one step, Home and End select the endpoints, and Enter opens the amount editor. Enter saves a valid amount and Escape cancels the edit. On Activity, Up and Down scroll the log, Home shows the newest entry and End shows the oldest.
 
-Harvester follows **Windows Settings → Accessibility → Visual effects → Animation effects** by default. To choose a setting just for this copy, save `Harvester.motion.txt` beside `Harvester.exe` with the single word `full` or `reduced`, then restart Harvester. Set it to `system` or remove the file to follow Windows again. Reduced motion keeps focus rings, pressed states and match indicators visible.
-
 **Clicking after Alt+Tab.** Harvester checks focus before each matchmaking attempt. It can tap an uncovered Battle, Find a Match, Attack!, or Next button using Windows touch. If the button stays visible, Harvester checks the screen again before trying another click. It restores the pointer after a foreground tap if the game still has focus and you have left the pointer in place. Background clicks go directly to the selected game window. While you hold Alt+Tab, Harvester sends clicks and camera drags directly to that same window and checks the result. When you release Alt into the game, foreground input becomes available again.
 
 **Auto Attack.** Enable **Auto Attack** on Home and choose an attack type. Harvester opens matchmaking, checks your loot rule and verifies deployment on a qualifying opponent. **Settings → Automation and limits → Attack progress bases** is on by default. It allows Auto Attack to deploy on a verified progress layout even when the loot is below your threshold. Turn it off to require your loot rule for every attack. Loot-only search continues to use your configured minimum.
@@ -68,6 +67,20 @@ Uncovered foreground targets can receive simultaneous Windows touch contacts. Ha
 1. Harvester waits for the village storage display or the Build list. When either storage reaches the threshold, it starts a spending round in **Buildings & Heroes**. With both automations enabled, it checks walls before the first attack from Home Village and after each return.
 2. Harvester can use both currencies even after their fill drops below the trigger. If both upgrade buttons are affordable, it uses the larger balance. It filters reflections from the storage bars and rechecks a changed balance after selecting a wall. It verifies the confirmation currency, price and final debit before counting an upgrade.
 3. When neither balance covers the first visible wall, Harvester checks that wall for the shortage prompt, dismisses it and closes any underlying confirmation. It also dismisses busy-builder gem offers and tries other eligible walls. At the end of the round it returns to the village and zooms out before matchmaking.
+
+## Dashboard motion
+
+Builds from `main` use full motion by default. Turning off Windows animations leaves the dashboard fade, tab changes, hover and press feedback, amount editor, session controls and match checks at their usual speed. Harvester leaves your Windows settings unchanged.
+
+To choose a mode for one installation, save a plain text file named `Harvester.motion.txt` beside `Harvester.exe`. Enter one word and restart Harvester.
+
+| Word | Behavior |
+| --- | --- |
+| `full` | Play dashboard transitions at Harvester’s own speed. |
+| `reduced` | Show changes immediately. Focus rings, button presses and match checks remain visible. |
+| `system` | Follow **Windows Settings → Accessibility → Visual effects → Animation effects**, including changes while Harvester runs. |
+
+Remove the file and restart to restore the default. A missing, unreadable, empty or unrecognized setting selects `full` in current source builds. The [2.0.0 download](https://github.com/ARTA-MA/Harvester/releases/tag/v2.0.0) defaults to `system`, so use `full` there to keep animations on.
 
 ## Gameplay error replays
 

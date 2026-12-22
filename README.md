@@ -27,6 +27,8 @@ Requires Google Play Games for PC and the Microsoft Visual C++ x64 runtime.
 
 **Upgrading?** Close Harvester first. Copy `config.json`, `statistics.json` and `replays` from your previous installation to keep your settings, totals and clips.
 
+**Keep animations on.** Builds from `main` use full dashboard motion by default. For the 2.0.0 download, save `full` in `Harvester.motion.txt` beside `Harvester.exe` and restart. See [motion settings](docs/reference.md#dashboard-motion) for reduced motion and Windows preferences.
+
 ## Dashboard guide
 
 ### 1. Connect the game
